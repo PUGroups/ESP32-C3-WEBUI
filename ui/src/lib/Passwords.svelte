@@ -16,6 +16,7 @@
     if (!ap && !up && !em) { ok = false; msg = t('أدخل كلمة مرور واحدة على الأقل'); return; }
     if (ap.length > 64 || up.length > 64) { ok = false; msg = t('فشل الحفظ'); return; }
     if (em && (em.length < 4 || em.length > 31)) { ok = false; msg = t('كلمة مرور الطوارئ بين 4 و 31 حرفًا'); return; }
+    if (ap === 'admin123' || up === 'user123' || em === '1234') { ok = false; msg = t('اختر كلمة مرور غير الافتراضية'); return; }
     const payload = {};
     if (ap) payload.ap = ap;
     if (up) payload.up = up;

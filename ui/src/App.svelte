@@ -1,7 +1,8 @@
 <script>
-  import { session } from './api.js';
+  import { session, authHeaders } from './api.js';
   import { t } from './store.svelte.js';
   import Login from './lib/Login.svelte';
+  import Setup from './lib/Setup.svelte';
   import Dashboard from './lib/Dashboard.svelte';
   import Wifi from './lib/Wifi.svelte';
   import Comm from './lib/Comm.svelte';
@@ -34,13 +35,16 @@
     { id: 'ota', icon: 'upload', label: 'تحديث', admin: true }
   ];
 
-  function onLogin(r) { role = r; tab = 'dash'; }
-  function logout() { session.clear(); role = ''; }
+  let setup = $state(session.setup);
+  function onLogin(r, mustChange) { role = r; tab = 'dash'; session.setup = setup = !!mustChange; }
+  function logout() { fetch('/logout', { method: 'POST', headers: authHeaders() }).catch(() => {}); session.clear(); role = ''; setup = false; }
 </script>
 
 <div class="container">
   {#if !role}
     <Login {onLogin} />
+  {:else if setup && role === 'admin'}
+    <Setup done={() => { session.setup = setup = false; }} {logout} />
   {:else}
     <div class="glass topbar">
       <div class="brand">

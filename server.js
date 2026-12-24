@@ -197,8 +197,10 @@ logPrintf('[boot] ESP32-C3 WebUI simulator ready\n');
 logPrintf('[wifi] AP ESP32_AP active (192.168.4.1)\n');
 
 // Auth & Emergency session
-let adminToken = '';
-let userToken = '';
+const sessions = new Map();   // رمز → دور، حتى 8 جلسات (الأقدم استعمالًا يسقط أولًا)
+function addSession(tok, role) { if (sessions.size >= 8) sessions.delete(sessions.keys().next().value); sessions.set(tok, role); }
+function dropRole(role) { for (const [k, r] of [...sessions]) if (!role || r === role) sessions.delete(k); }
+function roleOf(tok) { const r = sessions.get(tok); if (r) { sessions.delete(tok); sessions.set(tok, r); } return r; }
 let loginFails = 0;
 let loginLockUntil = 0;
 let resetWaitUntil = 0;
@@ -224,11 +226,11 @@ function accessKey() {
 }
 function isAdminToken(req) {
   const tok = req.get('user_token') || '';
-  return Boolean(tok && adminToken && constTimeEq(tok, adminToken));
+  return roleOf(tok) === 'admin';
 }
 function isAnyToken(req) {
   const tok = req.get('user_token') || '';
-  return Boolean(tok && ((adminToken && constTimeEq(tok, adminToken)) || (userToken && constTimeEq(tok, userToken))));
+  return Boolean(roleOf(tok));
 }
 function isAuthorizedEm(req) {
   const cookies = parseCookies(req);
@@ -829,15 +831,20 @@ app.post('/login', jsonBody, (req, res) => {
       saveUsers(users);
     }
     const token = crypto.randomBytes(16).toString('hex');
-    if (idx === 0) adminToken = token;
-    else userToken = token;
+    addSession(token, username);
     loginFails = 0; loginLockUntil = 0;
     logPrintf(`Login ok: ${username}\n`);
-    return res.json({ token, role: username });
+    return res.json({ token, role: username, ...(idx === 0 && password === 'admin123' ? { mustChange: true } : {}) });
   }
   logPrintf(`Login failed: ${username}\n`);
   if (++loginFails >= 5) { loginFails = 0; loginLockUntil = Date.now() + 30000; }
   return res.sendStatus(401);
+});
+
+app.post('/logout', (req, res) => {
+  if (!isAnyToken(req)) return res.sendStatus(401);
+  sessions.delete(req.get('User_Token'));
+  res.sendStatus(200);
 });
 
 app.post('/login/reset_request', (_req, res) => {
@@ -858,8 +865,7 @@ app.get('/login/reset_status', (_req, res) => {
       { username: 'admin', password: hashPassword('admin123') },
       { username: 'user', password: hashPassword('user123') }
     ]);
-    adminToken = '';
-    userToken = '';
+    dropRole();
     logPrintf('Passwords reset to defaults\n');
     return res.json({ state: 'done', admin: 'admin123', user: 'user123' });
   }
@@ -985,6 +991,7 @@ app.post('/settings/save_pass', jsonBody, (req, res) => {
   const up = typeof req.body?.up === 'string' ? req.body.up : '';
   const em = typeof req.body?.em === 'string' ? req.body.em : '';
   if (!ap && !up && !em) return res.sendStatus(400);
+  if (ap === 'admin123' || up === 'user123' || em === '1234') return res.status(400).json({ error: 'default' });
   if (ap.length > 64 || up.length > 64) return res.sendStatus(400);
   if (em && (em.length < 4 || em.length > 31)) return res.sendStatus(400);
   const u = getUsers();
@@ -995,10 +1002,12 @@ app.post('/settings/save_pass', jsonBody, (req, res) => {
     vfsWrite('/em_key', hashPassword(em));
     emSess = crypto.randomBytes(12).toString('hex');
   }
-  if (up) userToken = '';
+  if (up) dropRole('user');
   if (ap) {
-    adminToken = crypto.randomBytes(16).toString('hex');   // تسقط الجلسات القديمة
-    return res.json({ token: adminToken });
+    dropRole('admin');
+    const token = crypto.randomBytes(16).toString('hex');
+    addSession(token, 'admin');
+    return res.json({ token });
   }
   res.sendStatus(200);
 });

@@ -8,6 +8,9 @@ FsRouter gFs;
 #include <FS.h>
 #include <ArduinoJson.h>  // Use Version 7.x
 #include <Update.h>
+#include <Preferences.h>
+#include <esp_ota_ops.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
@@ -40,8 +43,12 @@ char access_key[97] = "1234";     // مفتاح صفحة الطوارئ /em: ا�
 static char emSess[33] = "";      // رمز جلسة الطوارئ العشوائي (يُولَّد كل إقلاع) ويوضع في الكوكي بدل المفتاح نفسه
 
 // --- Token Store ---
-char Admin_Token[33] = "";
-char User_Token[33] = "";
+// حتى MAX_SESSIONS جلسة معًا (هاتف وحاسوب...)؛ عند الامتلاء تسقط الأقدم استعمالًا
+#define MAX_SESSIONS 8
+enum { ROLE_ADMIN = 1, ROLE_USER = 2 };
+struct Session { char tok[33]; uint8_t role; uint32_t seen; };
+static Session sessions[MAX_SESSIONS];
+static uint32_t sessionClock = 0;
 // --- WiFi is Working 
 volatile bool wifiIsWorking = false;
 static bool staLost = false;              // فشل الاتصال بكل الشبكات المحفوظة: نعيد المحاولة دوريًا
@@ -142,6 +149,55 @@ const char* luaeng_fw_version() { return FW_VERSION; }
 
 static uint32_t uptimeSec() { return (uint32_t)(esp_timer_get_time() / 1000000ULL); }
 
+#define DEF_ADMIN "admin123"
+#define DEF_USER  "user123"
+#define DEF_EM    "1234"
+
+// --- الرجوع التلقائي بعد تحديث فاشل ---
+// بعد OTA يبقى البرنامج الجديد "تحت التجربة" حتى يعمل OTA_CONFIRM_MS. إن انهار OTA_MAX_CRASH مرات قبلها نعود إلى القسم السابق.
+// يُحسب الانهيار فقط (panic/watchdog) لا قطع الكهرباء ولا إعادة التشغيل العادية. والحد 5 أعلى من حارس التشغيل
+// التلقائي (3)، كي يُعطَّل السكريبت المتسبب أولًا بدل اتهام البرنامج. لا يحتاج bootloader جديدًا فيعمل مع الأجهزة الحالية.
+#define OTA_CONFIRM_MS 60000UL
+#define OTA_MAX_CRASH  5
+static bool otaTrial = false, otaRolledBack = false;
+static void otaArm() {
+  const esp_partition_t* next = esp_ota_get_boot_partition();     // Update.end جعله قسم الإقلاع
+  Preferences p; if (!next || !p.begin("ota", false)) return;
+  p.putUInt("trial", next->address); p.putUInt("crash", 0); p.putBool("rolled", false);
+  p.end();
+}
+static void otaConfirm() {
+  if (!otaTrial) return;
+  otaTrial = false;
+  Preferences p; if (p.begin("ota", false)) { p.putUInt("trial", 0); p.end(); }
+  logPrintf("Update confirmed\n");
+}
+static void otaBootCheck() {
+  Preferences p; if (!p.begin("ota", false)) return;
+  otaRolledBack = p.getBool("rolled", false);
+  const esp_partition_t* run = esp_ota_get_running_partition();
+  uint32_t trial = p.getUInt("trial", 0);
+  if (trial && run && run->address == trial) {
+    otaTrial = true;
+    esp_reset_reason_t r = esp_reset_reason();
+    if (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT) {
+      uint32_t n = p.getUInt("crash", 0) + 1;
+      p.putUInt("crash", n);
+      if (n >= OTA_MAX_CRASH) {
+        p.putUInt("trial", 0);
+        const esp_partition_t* prev = esp_ota_get_next_update_partition(NULL);
+        if (prev && esp_ota_set_boot_partition(prev) == ESP_OK) {   // يتحقق من سلامة الصورة قبل اختيارها
+          p.putBool("rolled", true); p.end();
+          Serial.println("Update keeps crashing, rolling back");
+          delay(100); ESP.restart();
+        }
+        otaTrial = false;
+      }
+    }
+  }
+  p.end();
+}
+
 // --- Login lockout & password reset (بزر فيزيائي) ---
 static uint8_t  loginFails = 0;
 static uint32_t loginLockUntil = 0;
@@ -233,18 +289,33 @@ static bool verifyPassword(const char* plain, const char* stored) {
 }
 
 // الرمز الفارغ مرفوض دائماً (قبل أول تسجيل دخول يكون الرمز فارغاً)
-static bool tokenMatches(AsyncWebServerRequest *request, const char* stored) {
+static bool sessionOk(AsyncWebServerRequest *request, uint8_t roles, bool drop = false) {
     if (!request->hasHeader("User_Token")) return false;
-    char tok[33];
-    portENTER_CRITICAL(&authMux);
-    strlcpy(tok, stored, sizeof(tok));
-    portEXIT_CRITICAL(&authMux);
-    if (tok[0] == '\0') return false;
     const char* g = request->getHeader("User_Token")->value().c_str();
-    return constTimeEq(tok, g);
+    if (strlen(g) != 32) return false;
+    bool ok = false;
+    portENTER_CRITICAL(&authMux);
+    for (auto& s : sessions) if (s.role && (s.role & roles) && constTimeEq(s.tok, g)) {
+      ok = true;
+      if (drop) memset(&s, 0, sizeof(s)); else s.seen = ++sessionClock;
+    }
+    portEXIT_CRITICAL(&authMux);
+    return ok;
 }
-static bool isAdminToken(AsyncWebServerRequest *request) { return tokenMatches(request, Admin_Token); }
-static bool isAnyToken(AsyncWebServerRequest *request)   { return tokenMatches(request, Admin_Token) || tokenMatches(request, User_Token); }
+static void sessionAdd(const char* tok, uint8_t role) {
+    portENTER_CRITICAL(&authMux);
+    Session* pick = &sessions[0];
+    for (auto& s : sessions) { if (!s.role) { pick = &s; break; } if (s.seen < pick->seen) pick = &s; }
+    strlcpy(pick->tok, tok, sizeof(pick->tok)); pick->role = role; pick->seen = ++sessionClock;
+    portEXIT_CRITICAL(&authMux);
+}
+static void sessionDropRoles(uint8_t roles) {
+    portENTER_CRITICAL(&authMux);
+    for (auto& s : sessions) if (s.role & roles) memset(&s, 0, sizeof(s));
+    portEXIT_CRITICAL(&authMux);
+}
+static bool isAdminToken(AsyncWebServerRequest *request) { return sessionOk(request, ROLE_ADMIN); }
+static bool isAnyToken(AsyncWebServerRequest *request)   { return sessionOk(request, ROLE_ADMIN | ROLE_USER); }
 
 // --- Hardware Usage Functions ---
 
@@ -705,9 +776,7 @@ static void doPasswordReset() {
     if (hashPassword("admin123", ha, sizeof(ha))) updateOrCreateJson("/users.json", "0_Obj.password", ha);
     if (hashPassword("user123", hu, sizeof(hu))) updateOrCreateJson("/users.json", "1_Obj.password", hu);
   }
-  portENTER_CRITICAL(&authMux);
-  Admin_Token[0] = 0; User_Token[0] = 0;
-  portEXIT_CRITICAL(&authMux);
+  sessionDropRoles(ROLE_ADMIN | ROLE_USER);
   loginFails = 0; loginLockUntil = 0;
   logPrintf("Passwords reset to defaults\n");
 }
@@ -930,9 +999,7 @@ void EmSetupAPI() {
           if (ok) seedDefaultFiles();
         }
         if (ok) {
-          portENTER_CRITICAL(&authMux);
-          Admin_Token[0] = 0; User_Token[0] = 0;
-          portEXIT_CRITICAL(&authMux);
+          sessionDropRoles(ROLE_ADMIN | ROLE_USER);
         }
         AsyncWebServerResponse *response = request->beginResponse(ok ? 200 : 500);
         if (isAuthorizedEm(request)) {refreshSessionEm(response);}
@@ -984,13 +1051,11 @@ void setupServerWeb() {
           if (hashPassword(p, hp, sizeof(hp))) updateOrCreateJson("/users.json", pathP, hp);
         }
         generateToken(token, sizeof(token));
-        portENTER_CRITICAL(&authMux);
-        if (userIdx == 0) strlcpy(Admin_Token, token, sizeof(Admin_Token));
-        else strlcpy(User_Token, token, sizeof(User_Token));
-        portEXIT_CRITICAL(&authMux);
+        sessionAdd(token, userIdx == 0 ? ROLE_ADMIN : ROLE_USER);
         JsonDocument resDoc;
         resDoc["token"] = token;
         resDoc["role"] = u;
+        if (userIdx == 0 && strcmp(p, DEF_ADMIN) == 0) resDoc["mustChange"] = true;   // الواجهة تفرض شاشة الإعداد الأول
         String res; serializeJson(resDoc, res);
         loginFails = 0; loginLockUntil = 0;
         logPrintf("Login ok: %s\n", u);
@@ -1001,6 +1066,10 @@ void setupServerWeb() {
     logPrintf("Login failed: %s\n", u);
     if (++loginFails >= 5) { loginFails = 0; loginLockUntil = millis() + 30000; if (!loginLockUntil) loginLockUntil = 1; }
     request->send(401);
+  });
+
+  server.on("/logout", HTTP_POST, [](AsyncWebServerRequest *request) {
+    request->send(sessionOk(request, ROLE_ADMIN | ROLE_USER, true) ? 200 : 401);
   });
 
   // --- إعادة ضبط كلمة المرور: تتطلب ضغط الزر الفيزيائي (GPIO من إعداد pinreset) خلال 30 ثانية ---
@@ -1077,6 +1146,7 @@ void setupServerWeb() {
       const char* up = doc["up"].is<const char*>() ? doc["up"].as<const char*>() : "";
       const char* em = doc["em"].is<const char*>() ? doc["em"].as<const char*>() : "";
       if (!*ap && !*up && !*em) { request->send(400); return; }
+      if (!strcmp(ap, DEF_ADMIN) || !strcmp(up, DEF_USER) || !strcmp(em, DEF_EM)) { request->send(400, "application/json", "{\"error\":\"default\"}"); return; }
       if ((*ap && strlen(ap) > 64) || (*up && strlen(up) > 64)) { request->send(400); return; }
       if (*em && (strlen(em) < 4 || strlen(em) > 31)) { request->send(400); return; }
       CfgLock _lk;
@@ -1087,18 +1157,15 @@ void setupServerWeb() {
           request->send(500); return;
         }
         generateToken(newTok, sizeof(newTok));            // الجلسات القديمة تسقط، وصاحب الطلب يستلم رمزًا جديدًا
-        portENTER_CRITICAL(&authMux);
-        strlcpy(Admin_Token, newTok, sizeof(Admin_Token));
-        portEXIT_CRITICAL(&authMux);
+        sessionDropRoles(ROLE_ADMIN);
+        sessionAdd(newTok, ROLE_ADMIN);
       }
       if (*up) {
         char hp[97];
         if (!hashPassword(up, hp, sizeof(hp)) || !updateOrCreateJson("/users.json", "1_Obj.password", hp)) {
           request->send(500); return;
         }
-        portENTER_CRITICAL(&authMux);
-        User_Token[0] = 0;
-        portEXIT_CRITICAL(&authMux);
+        sessionDropRoles(ROLE_USER);
       }
       if (*em) {
         char hk[97];
@@ -1231,6 +1298,7 @@ void setupServerWeb() {
     char tb[16]; snprintf(tb, sizeof(tb), "%.1f", (double)temperatureRead());
     d["Temp"] = atof(tb);
     d["Wake"] = wr; d["WakePin"] = wp;
+    d["RolledBack"] = otaRolledBack; d["Trial"] = otaTrial;
     String res; serializeJson(d, res);
     request->send(200, "application/json", res);
   });
@@ -1241,6 +1309,7 @@ void setupServerWeb() {
     OtaReq* ota = (OtaReq*)request->_tempObject;
     if (!ota) { request->send(400, "application/json", "{\"error\":\"no file\"}"); return; }
     if (ota->busyReject) { request->send(409, "application/json", "{\"error\":\"ota busy\"}"); return; }
+    const bool isFs = ota->fs;
     bool active = ota->active, started = ota->started, finished = ota->finished, unmounted = ota->fsUnmounted;
     char err[64]; strlcpy(err, ota->err, sizeof(err));
     ota->active = false;
@@ -1258,6 +1327,7 @@ void setupServerWeb() {
       return;
     }
     if (!finished) { request->send(400, "application/json", "{\"error\":\"no file\"}"); return; }
+    if (!isFs) otaArm();
     request->send(200, "application/json", "{\"ok\":true}");
     restartPending = true;
   }, [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
@@ -1640,6 +1710,8 @@ void setupServerWeb() {
 // --- Setup & Loop ---
 
 void setup() {
+  Serial.begin(115200);
+  otaBootCheck();                                  // أولًا: قبل أي كود قد ينهار
   if (!cfgMux) cfgMux = xSemaphoreCreateRecursiveMutex();
   gpio_deep_sleep_hold_dis();                      // فكّ تثبيت الأرجل بعد الاستيقاظ من النوم العميق
   for (int i = 0; i < 6; i++) gpio_hold_dis((gpio_num_t)i);
@@ -1662,6 +1734,7 @@ void setup() {
 }
 
 void loop() {
+  if (otaTrial && millis() > OTA_CONFIRM_MS) otaConfirm();
   if (sleepAt && (int32_t)(millis() - sleepAt) >= 0) { sleepAt = 0; doDeepSleep(); }
   if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; luaeng_shutdown(true); ESP.restart(); }
   if (mdnsApplyPending) { mdnsApplyPending = false; loadHost(); startMdns(); }

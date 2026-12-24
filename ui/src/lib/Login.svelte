@@ -24,7 +24,7 @@
     try {
       const r = await api('/login', { username, password });
       session.set(r.token, r.role);
-      onLogin(r.role);
+      onLogin(r.role, r.mustChange);
     } catch (err) {
       if (err.status === 429) { locked = true; msg = t('محاولات كثيرة، انتظر 30 ثانية'); }
       else if (err.status === 401) { fails++; msg = t('اسم المستخدم أو كلمة المرور غير صحيحة'); }

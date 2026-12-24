@@ -18,6 +18,7 @@
   let net = $state(null);
   let msg = $state('');
   let weak = $state(false);
+  let rolled = $state(false);
 
   function fmt(s) {
     const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -31,6 +32,7 @@
       storage = parseFloat(u.StorageUsage) || 0;
       version = u.Version || '';
       uptime = u.Uptime || 0;
+      rolled = !!u.RolledBack;
       temp = typeof u.Temp === 'number' ? u.Temp : null;
       wake = u.Wake === 'timer' ? t('مؤقت') : u.Wake === 'gpio' ? t('رجل') + ' GPIO' + u.WakePin : t('إقلاع عادي');
     } catch {}
@@ -65,6 +67,9 @@
   });
 </script>
 
+{#if rolled}
+  <div class="glass" style="color:var(--danger);font-size:13px">{t('آخر تحديث للبرنامج انهار مرارًا، فعاد الجهاز تلقائيًا إلى النسخة السابقة.')}</div>
+{/if}
 {#if weak}
   <div class="glass" style="color:var(--warning);font-size:13px">{t('كلمات مرور أو مفتاح الطوارئ (/em) ما زالت افتراضية: أي شخص على الشبكة يستطيع الدخول. غيّرها من تبويب كلمات المرور.')}</div>
 {/if}
