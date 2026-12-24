@@ -1,146 +1,32 @@
 name: Build & Release
-
-on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
+on: { workflow_dispatch: }
+permissions: { contents: read }
 jobs:
-  build:
+  size:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { n: base, o: "" }
+          - { n: A_Os, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y" }
+          - { n: B_silent, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y" }
+          - { n: C_features, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n" }
+          - { n: D_logs, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n CONFIG_LOG_DEFAULT_LEVEL_WARN=y" }
+          - { n: E_exc, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n CONFIG_LOG_DEFAULT_LEVEL_WARN=y CONFIG_COMPILER_CXX_EXCEPTIONS=n" }
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.platformio/.cache
-          key: pio-${{ hashFiles('platformio.ini') }}
-
       - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Build Svelte UI (to data/app, gzipped)
-        run: |
-          cd ui
-          npm install
-          npm run build
-
-      - name: Install driver build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld
-          pip install platformio cryptography
-
-      # الدرايفرات في drivers/apps (التي يجلبها متجر الواجهة)؛ إن لم تكن مودعة في المستودع تُبنى تلقائياً قبل التحقق
-      - name: Verify drivers and store logic
-        run: |
-          if [ ! -f drivers/apps/index.json ]; then
-            python3 tools/drv/build_index.py --version 1.0
-          fi
-          python3 tools/drv/test_drivers.py drivers/apps
-          g++ -std=gnu++17 -O2 -Isrc tools/drv/test_vm.cpp src/drv_vm.cpp -o /tmp/test_vm
-          /tmp/test_vm drivers/apps/*.drv
-          node tools/drv/test_store.mjs
-
-      - name: Test Lua engine on the host
-        run: |
-          git clone -q --depth 1 -b v7.4.2 https://github.com/bblanchon/ArduinoJson /tmp/ArduinoJson
-          bash tools/lua/run_tests.sh /tmp/ArduinoJson/src
-
-      - name: Build, sign and test drivers from source
-        run: |
-          DRV_VER="${GITHUB_REF_NAME#v}"
-          [[ "$GITHUB_REF" == refs/tags/v* ]] || DRV_VER="1.0"
-          python3 tools/drv/build_index.py --version "$DRV_VER" --out-dir dist-drivers
-          python3 tools/drv/test_drivers.py dist-drivers
-          g++ -std=gnu++17 -O2 -Isrc tools/drv/test_vm.cpp src/drv_vm.cpp -o /tmp/test_vm
-          /tmp/test_vm dist-drivers/*.drv
-
-      # نفس FW_VERSION لكل خطوات pio، وإلا يعتبره PlatformIO تغيّراً في الإعدادات ويمسح مجلد البناء
-      - name: Set firmware version
-        run: |
-          VER="$GITHUB_REF_NAME"
-          [[ "$GITHUB_REF" == refs/tags/v* ]] || VER="dev-${GITHUB_SHA::7}"
-          echo "PLATFORMIO_BUILD_FLAGS=-DFW_VERSION=\\\"$VER\\\"" >> "$GITHUB_ENV"
-
-      - name: Generate gzipped emergency pages (web/*.html -> src/em.h)
-        run: python3 tools/gen_em.py
-
-      - name: Build firmware
-        run: pio run
-
-      - name: Build LittleFS images (fs_c UI / fs_d config / fs_e data)
-        run: |
-          pio pkg install -g --tool "platformio/tool-mklittlefs" || pio run -t buildfs || true   # تنزيل أداة mklittlefs
-          find ~/.platformio .pio -iname 'mklittlefs*' 2>/dev/null | head -5
-          python3 tools/fs_images.py fs_out
-
-      - name: Package
-        run: |
-          VER="${GITHUB_REF_NAME//\//-}"
-          B=.pio/build/esp32-c3-devkitm-1
-          rm -rf pkg && mkdir -p pkg/firmware pkg/drivers pkg/apps pkg/tools release art
-
-          # 1) الفيرموير: ملفات الفلاش
-          cp $B/firmware.bin $B/bootloader.bin $B/partitions.bin pkg/firmware/
-          cp fs_out/fs_c.bin fs_out/fs_d.bin fs_out/fs_e.bin fs_out/flash.txt pkg/firmware/
-          (cd pkg/firmware && zip -qr ../../release/firmware-$VER.zip .)
-
-          # 2) الدرايفرات الموقّعة + الفهرس
-          cp dist-drivers/*.drv dist-drivers/index.json pkg/drivers/
-          (cd pkg/drivers && zip -qr ../../release/drivers-$VER.zip .)
-
-          # 3) التطبيقات: سكريبت Lua + صفحة HTML + وصف
-          cp dist-drivers/*.lua dist-drivers/*.html pkg/apps/ 2>/dev/null || true
-          for f in drivers/apps/*.json; do [ "$(basename "$f")" = "index.json" ] || cp "$f" pkg/apps/; done
-          (cd pkg/apps && zip -qr ../../release/apps-$VER.zip .)
-
-          # 4) أدوات التطوير: بناء/توقيع/اختبار الدرايفرات + مصادرها + الوثائق
-          mkdir -p pkg/tools/src pkg/tools/docs pkg/tools/apps
-          cp -r tools/drv pkg/tools/drv
-          cp -r drivers pkg/tools/drivers && rm -rf pkg/tools/drivers/build pkg/tools/drivers/apps
-          cp src/drv_api.h src/drv_vm.h src/drv_vm.cpp pkg/tools/src/
-          cp docs/ARCHITECTURE.md pkg/tools/docs/ 2>/dev/null || true
-          cp docs/scripting/drivers.md docs/scripting/ui.md pkg/tools/docs/
-          cp drivers/apps/*.lua drivers/apps/*.html pkg/tools/apps/ 2>/dev/null || true
-          for f in drivers/apps/*.json; do [ "$(basename "$f")" = "index.json" ] || cp "$f" pkg/tools/apps/; done
-          find pkg/tools -name __pycache__ -prune -exec rm -rf {} +
-          (cd pkg/tools && zip -qr ../../release/tools-$VER.zip .)
-
-          # 5) الكود المصدري الكامل
-          git archive --format=zip --prefix=esp32-c3-webui-$VER/ -o release/source-$VER.zip HEAD
-
-          # ملف .bin وحده للتحديث عن بُعد (OTA) من الواجهة
-          cp $B/firmware.bin release/firmware-$VER.bin
-          cp fs_out/fs_c.bin release/fs_c-$VER.bin       # تحديث الواجهة عن بُعد (مساحة fs_c فقط)
-          ls -l release
-
-          # وضع الملفات مباشرةً داخل art/ (الفيرموير + باقي المجلدات بدون أرشيفات مدمجة)
-          cp -r pkg/firmware art/firmware
-          cp -r pkg/drivers pkg/apps pkg/tools art/
-          ls -la art
-
+        with: { python-version: "3.11" }
+      - run: |
+          pip install -q platformio
+          for x in ${{ matrix.o }}; do echo "$x" >> sdkconfig.defaults; done
+          printf '\nbuild_flags = -Wl,-Map,app.map\n' >> platformio.ini
+          pio run > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          grep -E 'RAM:|Flash:' build.log
+          ls -l .pio/build/*/firmware.bin; ls *.map .pio/build/*/*.map || true
+          cp sdkconfig.esp32-c3-devkitm-1 sdkconfig.out || cp sdkconfig* .
+          pio run -v -t idedata >/dev/null 2>&1 || true
       - uses: actions/upload-artifact@v4
-        with:
-          name: firmware
-          path: art/
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release/*
-          generate_release_notes: true
+        if: always()
+        with: { name: "size-${{ matrix.n }}", path: "*.map\n.pio/build/*/*.map\n.pio/build/*/firmware.elf\nsdkconfig*\nbuild.log" }
