@@ -36,11 +36,13 @@
   async function startReset() {
     if (!await askConfirm(t('سيُعاد ضبط كلمات المرور إلى الافتراضية. بعد الموافقة اضغط زر الجهاز الفيزيائي. هل تريد المتابعة؟'))) return;
     msg = ''; resetInfo = '';
-    let pin = 0;
+    let pin = 0, hold = false;
     try {
       const r = await api('/login/reset_request', {});
-      pin = r.pin;
-    } catch { ok = false; msg = t('تعذر بدء إعادة الضبط (تحقق من رقم PIN في الإعدادات)'); return; }
+      pin = r.pin; hold = !!r.hold;
+    } catch (e) {
+      if (e.status === 409) { ok = false; msg = t('زر إعادة الضبط مستعمل من سكريبت يعمل الآن. أوقفه، أو استعمل صفحة الطوارئ /em'); return; }
+      ok = false; msg = t('تعذر بدء إعادة الضبط (تحقق من رقم PIN في الإعدادات)'); return; }
     resetting = true;
     for (let i = 0; i < 40; i++) {
       await new Promise((r) => setTimeout(r, 1000));
@@ -52,7 +54,7 @@
           fails = 0; locked = false; resetting = false;
           return;
         }
-        if (s.state === 'waiting') resetInfo = t('اضغط زر الجهاز (GPIO {n}) خلال {s} ثانية').replace('{n}', pin).replace('{s}', s.left);
+        if (s.state === 'waiting') resetInfo = t(hold ? 'اضغط زر الجهاز (GPIO {n}) مطوّلًا (ثانيتين) خلال {s} ثانية' : 'اضغط زر الجهاز (GPIO {n}) خلال {s} ثانية').replace('{n}', pin).replace('{s}', s.left);
         else break;
       } catch {}
     }

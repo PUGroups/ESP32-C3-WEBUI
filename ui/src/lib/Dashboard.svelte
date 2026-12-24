@@ -17,6 +17,7 @@
   let slLevel = $state(1);
   let net = $state(null);
   let msg = $state('');
+  let weak = $state(false);
 
   function fmt(s) {
     const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -55,12 +56,18 @@
   }
 
   $effect(() => {
+    if (role === 'admin') api('/settings/get_pass').then((r) => (weak = !!(r?.defAp || r?.defUp || r?.defEm))).catch(() => {});
+  });
+  $effect(() => {
     refresh();
     const timer = setInterval(refresh, 4000);
     return () => clearInterval(timer);
   });
 </script>
 
+{#if weak}
+  <div class="glass" style="color:var(--warning);font-size:13px">{t('كلمات مرور أو مفتاح الطوارئ (/em) ما زالت افتراضية: أي شخص على الشبكة يستطيع الدخول. غيّرها من تبويب كلمات المرور.')}</div>
+{/if}
 <div class="grid-2">
   <div class="glass">
     <h2><Icon name="activity" size={17} /> {t('استخدام الموارد')}</h2>

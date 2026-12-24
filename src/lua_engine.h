@@ -18,6 +18,8 @@ String luaeng_libs_json();
 bool luaeng_bus_publish(const char* topic, const char* text);
 String luaeng_storage_dump(const char* name);
 void luaeng_stop_all();
+void luaeng_shutdown(bool restarting, uint32_t maxMs = 2000);   // إيقاف نظيف قبل إعادة التشغيل/النوم (لا يُستأنف المحرك بعده)
+int luaeng_pin_use(int pin);              // 0 حر · 1 ناقل I2C · 2 مستعمل لغير ذلك
 String luaeng_list_text();                // عرض نصي للطرفية
 String luaeng_list_json();                // JSON للواجهة
 bool luaeng_valid_name(const char* name);

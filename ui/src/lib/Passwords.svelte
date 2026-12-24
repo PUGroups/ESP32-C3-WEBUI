@@ -1,11 +1,15 @@
 <script>
-  import { api } from '../api.js';
+  import { api, session } from '../api.js';
   import { t } from '../store.svelte.js';
   import PassInput from './PassInput.svelte';
   import Icon from './Icon.svelte';
 
   let ap = $state(''); let up = $state(''); let em = $state('');
   let msg = $state(''); let ok = $state(true);
+
+  let weak = $state({});
+  async function loadWeak() { try { weak = await api('/settings/get_pass') || {}; } catch {} }
+  $effect(() => { loadWeak(); });
 
   async function save(e) {
     e.preventDefault();
@@ -17,7 +21,9 @@
     if (up) payload.up = up;
     if (em) payload.em = em;
     try {
-      await api('/settings/save_pass', payload);
+      const r = await api('/settings/save_pass', payload);
+      if (r?.token) session.set(r.token, session.role);   // تغيير كلمة admin يُسقط كل الجلسات ويعطي هذه رمزًا جديدًا
+      loadWeak();
       ap = ''; up = ''; em = '';
       ok = true; msg = t('تم الحفظ');
     } catch { ok = false; msg = t('فشل الحفظ'); }
@@ -27,6 +33,9 @@
 <form class="glass" onsubmit={save}>
   <h2><Icon name="key" size={17} /> {t('كلمات المرور')}</h2>
   <p style="font-size:12px;color:var(--muted);margin-bottom:10px">{t('تُخزَّن كلمات المرور معمّاة ولا يمكن استرجاعها؛ اترك الحقل فارغًا للإبقاء على كلمة المرور الحالية.')}</p>
+  {#if weak.defAp || weak.defUp || weak.defEm}
+    <p style="font-size:13px;color:var(--warning);margin-bottom:10px">{t('ما زالت افتراضية ويعرفها الجميع، غيّرها:')} {[weak.defAp && 'admin', weak.defUp && 'user', weak.defEm && '/em'].filter(Boolean).join('، ')}</p>
+  {/if}
   <label for="a">{t('كلمة مرور admin')}</label>
   <PassInput id="a" bind:value={ap} placeholder={t('كلمة مرور جديدة (اتركها فارغة للإبقاء)')} autocomplete="new-password" />
   <label for="u">{t('كلمة مرور user')}</label>

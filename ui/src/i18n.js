@@ -1,5 +1,10 @@
 // المفتاح = النص العربي، والقيمة = الترجمة الإنجليزية. أي نص بلا ترجمة يظهر بالعربية.
 export const en = {
+  'زر إعادة الضبط مستعمل من سكريبت يعمل الآن. أوقفه، أو استعمل صفحة الطوارئ /em': 'The reset button pin is in use by a running script. Stop it, or use the emergency page /em',
+  'اضغط زر الجهاز (GPIO {n}) مطوّلًا (ثانيتين) خلال {s} ثانية': 'Hold the device button (GPIO {n}) for 2 seconds, within {s}s',
+  'ما زالت افتراضية ويعرفها الجميع، غيّرها:': 'Still set to the publicly known default, please change:',
+  'كلمات مرور أو مفتاح الطوارئ (/em) ما زالت افتراضية: أي شخص على الشبكة يستطيع الدخول. غيّرها من تبويب كلمات المرور.': 'A password or the emergency key (/em) is still the default: anyone on the network can get in. Change it in the Passwords tab.',
+  'رقم PIN غير صالح: المسموح 0-10 و20 و21': 'Invalid PIN number: allowed 0-10, 20 and 21',
   // App
   'مدير': 'Admin', 'مستخدم': 'User', 'خروج': 'Logout',
   'الحالة': 'Status', 'الواي فاي': 'WiFi', 'الاتصال': 'Connection', 'كلمات المرور': 'Passwords',

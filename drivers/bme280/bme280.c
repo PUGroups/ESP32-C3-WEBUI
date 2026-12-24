@@ -59,8 +59,10 @@ static int do_open(void** ctx, const drv_api_t* api, const drv_kv_t* cfg, int n)
     b->dig_H6 = (int8_t)c2[6];
     wr_reg(b, 0xF2, 0x01); // hum osrs x1
   }
-  wr_reg(b, 0xF4, 0x27);   // temp x1, press x1, normal mode
+  wr_reg(b, 0xF4, 0x00);   // نوم: كتابة config قد تُهمل في الوضع العادي
   wr_reg(b, 0xF5, 0xA0);   // standby 1000ms
+  wr_reg(b, 0xF4, 0x27);   // temp x1, press x1, normal mode
+  api->delay_ms(15);       // انتظر أول قياس، وإلا أعادت read() قيمة إعادة الضبط (0x80000)
   *ctx = b;
   return 0;
 }

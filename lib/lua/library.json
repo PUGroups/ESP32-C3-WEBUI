@@ -4,6 +4,7 @@
   "build": {
     "flags": [
       "-Os",
+      "-DMAXCCALLS=60",
       "-w"
     ]
   }

@@ -170,8 +170,18 @@ void luaE_checkcstack (lua_State *L) {
 }
 
 
+/* ESP32: real C-stack check (engine overrides this weak default) */
+__attribute__((weak)) int esp_lua_stack_low (void) { return 0; }
+
+LUAI_FUNC void luaE_checknative (lua_State *L) {
+  if (l_unlikely(esp_lua_stack_low()))
+    luaG_runerror(L, "C stack overflow");
+}
+
+
 LUAI_FUNC void luaE_incCstack (lua_State *L) {
   L->nCcalls++;
+  luaE_checknative(L);
   if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS))
     luaE_checkcstack(L);
 }

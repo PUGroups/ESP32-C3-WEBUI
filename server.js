@@ -965,7 +965,9 @@ app.get('/settings/get_pin', (req, res) => {
 app.post('/settings/save_pin', jsonBody, (req, res) => {
   if (!isAdminToken(req)) return res.sendStatus(401);
   const st = getSettings();
-  st.pinreset = String(req.body?.pin ?? '9');
+  const pin = String(req.body?.pin ?? '').trim();
+  if (!/^([0-9]|10|20|21)$/.test(pin)) return res.status(400).json({ error: 'bad pin' });
+  st.pinreset = pin;
   saveSettings(st);
   res.sendStatus(200);
 });
@@ -973,7 +975,8 @@ app.post('/settings/save_pin', jsonBody, (req, res) => {
 app.get('/settings/get_pass', (req, res) => {
   if (!isAdminToken(req)) return res.sendStatus(401);
   const u = getUsers();
-  res.json({ hasAp: Boolean(u[0]?.password), hasUp: Boolean(u[1]?.password), hasEm: vfsFiles.has('/em_key'), ap: '', up: '', em: '' });
+  res.json({ hasAp: Boolean(u[0]?.password), hasUp: Boolean(u[1]?.password), hasEm: vfsFiles.has('/em_key'), ap: '', up: '', em: '',
+    defAp: verifyPassword('admin123', u[0]?.password), defUp: verifyPassword('user123', u[1]?.password), defEm: verifyPassword('1234', vfsReadText('/em_key').trim() || '1234') });
 });
 
 app.post('/settings/save_pass', jsonBody, (req, res) => {
@@ -991,6 +994,11 @@ app.post('/settings/save_pass', jsonBody, (req, res) => {
   if (em) {
     vfsWrite('/em_key', hashPassword(em));
     emSess = crypto.randomBytes(12).toString('hex');
+  }
+  if (up) userToken = '';
+  if (ap) {
+    adminToken = crypto.randomBytes(16).toString('hex');   // تسقط الجلسات القديمة
+    return res.json({ token: adminToken });
   }
   res.sendStatus(200);
 });
