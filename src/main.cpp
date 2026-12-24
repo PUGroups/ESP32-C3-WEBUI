@@ -20,6 +20,7 @@ FsRouter gFs;
 #include <freertos/semphr.h>
 #include "lua_engine.h"
 #include "drv_loader.h"
+#include "mqtt_ha.h"
 #include "em.h"           // صفحات الطوارئ المضغوطة (مولَّد من web/*.html)
 #include "sha_util.h"
 #include <string.h>
@@ -79,6 +80,7 @@ const char* wakeReason(int* pin) {
   return "reset";
 }
 static void doDeepSleep() {
+  mqttc_shutdown(true);                             // قبل المحرك: يرسل آخر القيم المعلّقة
   luaeng_shutdown(false);                          // on_stop وحفظ storage قبل فقدان الذاكرة
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
   if (sleepSecs) esp_sleep_enable_timer_wakeup((uint64_t)sleepSecs * 1000000ULL);
@@ -624,6 +626,25 @@ void loadsetting() {
   getJson("/settings.json", "0_Obj.pinreset", pinreset, sizeof(pinreset));
   applyWiFi();
   
+}
+
+// --- MQTT ---
+void mqttTelemetry(JsonDocument& d) {
+  char tb[16]; snprintf(tb, sizeof(tb), "%.1f", (double)temperatureRead());
+  d["temp"] = atof(tb); d["rssi"] = WiFi.RSSI(); d["heap"] = ESP.getFreeHeap(); d["uptime"] = uptimeSec(); d["ip"] = WiFi.localIP().toString();
+}
+void mqttRestartRequested() { logPrintf("Restart requested over MQTT\n"); restartPending = true; }
+static bool cleanText(const char* s, size_t max) { size_t n = strlen(s); if (n > max) return false; for (; *s; s++) if ((unsigned char)*s < 0x20) return false; return true; }
+// يتحقق من إعدادات MQTT وينسخ الحقول المعروفة فقط. pass غير موجود = أبقِ الحالية
+static bool mqttClean(JsonObjectConst in, JsonDocument& out) {
+  JsonDocument old; mqttLoad(old);
+  const char* host = in["host"] | ""; const char* user = in["user"] | "";
+  const char* pass = in["pass"].is<const char*>() ? in["pass"].as<const char*>() : (old["pass"] | "");
+  long port = in["port"] | 1883L; bool en = in["en"] | false;
+  if (!cleanText(host, 64) || strchr(host, ' ') || strchr(host, '/') || !cleanText(user, 64) || !cleanText(pass, 64) || port < 1 || port > 65535 || (en && !*host)) return false;
+  out["en"] = en; out["host"] = host; out["port"] = port; out["user"] = user; out["pass"] = *user ? pass : "";
+  out["disc"] = in["disc"] | true; out["ctl"] = in["ctl"] | true;
+  return true;
 }
 
 // --- Emergency Tools Helper ---
@@ -1250,6 +1271,27 @@ void setupServerWeb() {
     request->send(200, "application/json", res);
   });
 
+  server.on("/settings/get_mqtt", HTTP_GET, [](AsyncWebServerRequest *request){
+    if (!isAdminToken(request)) { request->send(401); return; }
+    JsonDocument c, d; mqttLoad(c);
+    d["en"] = c["en"] | false; d["host"] = c["host"] | ""; d["port"] = c["port"] | 1883; d["user"] = c["user"] | "";
+    d["hasPass"] = *(c["pass"] | "") != 0;                       // كلمة المرور لا تُعاد أبدًا
+    d["disc"] = c["disc"] | true; d["ctl"] = c["ctl"] | true;
+    d["state"] = (const char*)mqttc_state(); d["base"] = mqttc_base();
+    String res; serializeJson(d, res);
+    request->send(200, "application/json", res);
+  });
+  server.on("/settings/save_mqtt", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL,
+  [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+    if (!isAdminToken(request)) { if (index == 0) request->send(401); return; }
+    if (!collectBody(request, data, len, index, total, 512)) return;
+    JsonDocument d, out;
+    if (deserializeJson(d, (const char*)request->_tempObject, total) || !d.is<JsonObject>() || !mqttClean(d.as<JsonObjectConst>(), out)) { request->send(400); return; }
+    if (!writeJsonAtomic(MQTT_FILE, out)) { request->send(500); return; }
+    mqttc_reload();
+    request->send(200);
+  });
+
   server.on("/settings/get_comm", HTTP_GET, [](AsyncWebServerRequest *request){
     if (!isAnyToken(request)) { request->send(401); return; }
     char l[40] = "", h[65] = "";
@@ -1417,6 +1459,7 @@ void setupServerWeb() {
         String k = f.readString(); k.trim(); f.close();
         if (k.length()) doc["em_key"] = k;
       }
+      JsonDocument mq; if (mqttLoad(mq)) doc["mqtt"] = mq;
     }
     String out; serializeJson(doc, out);
     AsyncWebServerResponse *response = request->beginResponse(200, "application/json", out);
@@ -1476,6 +1519,10 @@ void setupServerWeb() {
         if (!writeJsonAtomic(NETS_FILE, nd)) { request->send(500); return; }
       } else if (LittleFS.exists(NETS_FILE)) {
         LittleFS.remove(NETS_FILE);
+      }
+      if (doc["mqtt"].is<JsonObject>()) {
+        JsonDocument mq;
+        if (mqttClean(doc["mqtt"].as<JsonObjectConst>(), mq) && !writeJsonAtomic(MQTT_FILE, mq)) { request->send(500); return; }
       }
       if (hk[0] && !writeFileAtomic("/em_key", hk, strlen(hk))) { request->send(500); return; }
     }
@@ -1729,6 +1776,7 @@ void setup() {
   EmSetupAPI();
   setupServerWeb();
   drv_boot_load();
+  mqttc_begin(hostname_);
   luaeng_begin();
   server.begin();
 }
@@ -1736,7 +1784,7 @@ void setup() {
 void loop() {
   if (otaTrial && millis() > OTA_CONFIRM_MS) otaConfirm();
   if (sleepAt && (int32_t)(millis() - sleepAt) >= 0) { sleepAt = 0; doDeepSleep(); }
-  if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; luaeng_shutdown(true); ESP.restart(); }
+  if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; mqttc_shutdown(false); luaeng_shutdown(true); ESP.restart(); }
   if (mdnsApplyPending) { mdnsApplyPending = false; loadHost(); startMdns(); }
   if (wifiApplyPending) {
     wifiApplyPending = false;
@@ -1764,6 +1812,7 @@ void loop() {
   }
   if (restartPending) {
     delay(1000); // أمهل الرد وقتاً ليصل ثم أعد التشغيل
+    mqttc_shutdown(false);
     luaeng_shutdown(true);
     ESP.restart();
   }

@@ -1,7 +1,7 @@
 #pragma once
 // تقسيم LittleFS إلى ثلاث مساحات مستقلة (انظر docs/PARTITIONS.md):
 //   C  fs_c : الواجهة (/app)                              ← تُحدَّث بـ OTA وحدها
-//   D  fs_d : الإعدادات: settings.json users.json wifi_nets.json em_key
+//   D  fs_d : الإعدادات: settings.json users.json wifi_nets.json em_key mqtt.json
 //   E  fs_e : سكريبتات Lua والدرايفرات وإعدادات الإقلاع وصفحات التطبيقات (كل ما عدا ما سبق)
 // يحافظ الموجّه على واجهة LittleFS المعتادة (open/exists/remove/rename/...) ويختار المساحة من المسار،
 // فلا يتغير بقية الكود. المساحات تُركَّب على /c و/d و/e.
@@ -31,7 +31,7 @@ struct FsRouter {
     String s = p.startsWith("/") ? p : "/" + p;
     int dp = drivePrefix(s); if (dp >= 0) return dp;
     if (s.startsWith("/app") && (s.length() == 4 || s[4] == '/')) return 0;
-    if (isName(s, "/settings.json") || isName(s, "/users.json") || isName(s, "/wifi_nets.json") || isName(s, "/em_key")) return 1;
+    if (isName(s, "/settings.json") || isName(s, "/users.json") || isName(s, "/wifi_nets.json") || isName(s, "/em_key") || isName(s, "/mqtt.json")) return 1;
     return 2;
   }
   fs::LittleFSFS& part(int i) { return i == 0 ? c : (i == 1 ? d : e); }

@@ -4,35 +4,7 @@
 #include <functional>
 #include <fstream>
 #include <sstream>
-#include <Arduino.h>
-#include "lua_engine.h"
-#include "drv_loader.h"
-#include "fs_router.h"
-#include "Wire.h"
-#include "SPI.h"
-#include <pthread.h>
-#include <stdarg.h>
-#include <unistd.h>
-int pins[32];ESP_ ESP;W_ Wire;S_ SPI;FS_ LittleFS;std::map<std::string,std::string> disk;std::recursive_mutex dm;std::string lg;std::mutex lm;
-// وقت حقيقي
-uint32_t millis(){static auto t0=std::chrono::steady_clock::now();return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-t0).count()+1;}
-void delay(uint32_t n){usleep(n*1000);}
-void logPrintf(const char*f,...){char b[300];va_list a;va_start(a,f);vsnprintf(b,300,f,a);va_end(a);std::lock_guard<std::mutex>l(lm);lg+=b;}
-bool requestDeepSleep(uint32_t,uint32_t,int){return 1;}const char*WR="reset";const char*wakeReason(int*p){*p=-1;return WR;}
-static uint8_t*stk;static void(*fn)(void*);static void*tr(void*){fn(0);return 0;}
-#define STK 65536
-void xTaskCreate(void(*f)(void*),const char*,int,void*,int,void*){fn=f;pthread_attr_t a;pthread_attr_init(&a);posix_memalign((void**)&stk,4096,STK);pthread_attr_setstack(&a,stk,STK);pthread_t t;pthread_create(&t,&a,tr,0);}
-uint8_t*xTaskGetStackStart(void*){return stk;}
-DrvEntry A,B;DrvEntry*drv_acquire(const char*n){return !strcmp(n,"a")?&A:!strcmp(n,"b")?&B:0;}void drv_release(DrvEntry*){}int drv_snapshot(DrvBrief*,int){return 0;}
-int drv_vm_open(DrvEntry*,const drv_kv_t*,int,uint32_t*c){*c=1;return 0;}int drv_vm_invoke(DrvEntry*,int,uint32_t,const drv_val_t*,int,drv_val_t*,int*n){*n=0;return 0;}void drv_vm_close(DrvEntry*,uint32_t){}
-bool run(const char*n,const char*c){return luaeng_run(n,c,strlen(c));}
-void w(int ms){usleep(ms*1000);}
-const char* luaeng_fw_version(){return "t";}
-
-static bool has(const std::string& t){std::lock_guard<std::mutex>l(lm);return lg.find(t)!=std::string::npos;}
-static bool until(std::function<bool()>f,int ms=3000){for(int i=0;i<ms;i+=10){if(f())return true;w(10);}return f();}
-static std::string list(){return luaeng_list_text().s;}
-static bool started(const char*n){return until([=]{return has(std::string("[")+n+"] started");});}
+#include "fakes.h"
 struct Case{const char*name;std::function<void()>pre;std::function<bool()>body;};
 static void autorun(const char*wake){disk["/scripts/autorun.txt"]="s\n";disk["/scripts/s.lua"]="log('hi')";disk["/scripts/.boot"]="3";WR=wake;}
 int main(int ac,char**av){
@@ -53,6 +25,8 @@ int main(int ac,char**av){
  {"shutdown runs on_stop and saves storage",no,[]{run("kv","storage.set('n',5) function on_stop() storage.set('z',1) end");if(!started("kv"))return false;luaeng_shutdown(false);auto&d=disk["/scripts/.data/kv.json"];return d.find("\"n\":5")!=std::string::npos&&d.find("\"z\":1")!=std::string::npos;}},
  {"delete removes storage",no,[]{run("kv","storage.set('n',5)");if(!started("kv"))return false;luaeng_delete("kv");return until([]{return list().find("kv")==std::string::npos;})&&(w(50),!disk.count("/scripts/.data/kv.json"));}},
  {"driver method on another driver's handle",no,[]{run("m","local a=drv.open('a') local b=drv.open('b') log(a.z(b)) log(a:x())");return until([]{return has("nil\tbad_args")&&has("[m] true");});}},
+ {"mqtt API is safe while MQTT is off",no,[]{run("q","log(mqtt.connected(),mqtt.publish('a/b',1)) mqtt.sensor('t',{unit='C'}) mqtt.set('t',2.5) mqtt.subscribe('~/x',function() end) mqtt.unsubscribe('~/x') log(pcall(mqtt.publish,'a/#',1)) log(pcall(mqtt.set,'zz',1))");return until([]{return has("[q] false\tfalse")&&has("wildcard not allowed")&&has("mqtt.sensor('zz')")&&has("[q] started");});}},
+ {"mqtt topic matching",no,[]{auto m=mqttTopicMatch;return m("a/b","a/b")&&!m("a/b","a/c")&&!m("a/b","a/bc")&&!m("a/bc","a/b")&&m("a/+/c","a/x/c")&&!m("a/+","a/x/y")&&m("a/#","a/x/y")&&m("a/#","a")&&m("#","z/y")&&!m("a/b/c","a/b")&&m("+/+","a/b")&&!m("+","a/b");}},
  {"autorun survives deep-sleep wakes",[]{autorun("timer");},[]{return until([]{return has("[s] hi");})&&disk["/scripts/autorun.txt"]=="s\n";}},
  {"autorun disabled after quick reboots",[]{autorun("reset");},[]{return until([]{return has("autorun disabled");})&&disk["/scripts/autorun.txt"].empty();}},
  };

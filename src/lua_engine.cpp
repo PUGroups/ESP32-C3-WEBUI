@@ -2,6 +2,7 @@
 #include <time.h>
 #include "drv_loader.h"
 #include "fs_router.h"
+#include "mqtt_ha.h"
 #include <Wire.h>
 #include <SPI.h>
 #include <ArduinoJson.h>
@@ -485,6 +486,19 @@ static void pushMsg(uint8_t panel, const char* name, const char* val) {
   xSemaphoreGive(uiMux);
 }
 
+// ---------- mqtt: حساسات واشتراكات (تقرؤها مهمة MQTT تحت uiMux) ----------
+#define MAX_MQ_SENSORS (LUAENG_MQTT_ITEMS - MAX_WIDGETS)
+struct MqSensor { bool used; uint8_t owner; char script[NAME_LEN]; char id[ID_LEN]; char name[24]; char unit[12]; char cls[24]; char val[VAL_LEN]; };
+struct MqSub { bool used; uint8_t owner; char topic[MQTT_TOPIC_LEN]; int ref; };
+struct MqIn { char topic[MQTT_TOPIC_LEN]; char data[MQTT_DATA_LEN]; };
+static MqSensor mqSensors[MAX_MQ_SENSORS];
+static MqSub mqSubs[LUAENG_MQTT_SUBS];
+static QueueHandle_t mqInQ = nullptr;             // يُنشأ عند أول اشتراك
+static void mqDrop(int slot) {
+  for (auto& x : mqSensors) if (x.used && x.owner == slot) x.used = false;
+  for (auto& x : mqSubs) if (x.used && x.owner == slot) x.used = false;
+}
+
 static void uiDrop(int slot) {
   xSemaphoreTake(uiMux, portMAX_DELAY);
   for (int i = 0; i < MAX_PANELS; i++) if (panels[i].used && panels[i].owner == slot) {
@@ -492,6 +506,7 @@ static void uiDrop(int slot) {
     for (auto& w : widgets) if (w.used && w.panel == i) w.used = false;
     for (auto& m : msgs) if (m.seq && m.panel == i) m.seq = 0;
   }
+  mqDrop(slot);
   uiVer++;
   xSemaphoreGive(uiMux);
 }
@@ -656,6 +671,12 @@ static int l_storage_clear(lua_State* L);
 static int l_bus_publish(lua_State* L);
 static int l_bus_subscribe(lua_State* L);
 static int l_bus_unsubscribe(lua_State* L);
+static int l_mqtt_connected(lua_State* L);
+static int l_mqtt_publish(lua_State* L);
+static int l_mqtt_subscribe(lua_State* L);
+static int l_mqtt_unsubscribe(lua_State* L);
+static int l_mqtt_sensor(lua_State* L);
+static int l_mqtt_set(lua_State* L);
 static int l_require(lua_State* L);
 static int l_i2c_begin(lua_State* L);
 static int l_i2c_stop(lua_State* L);
@@ -716,6 +737,13 @@ static int t_on_stop(lua_State* L) {
   return 0;
 }
 struct CallCtx { const char* name; int panel; int ref; JsonVariantConst val; };
+static int t_mqtt_event(lua_State* L) {
+  MqIn* m = (MqIn*)lua_touserdata(L, 1);
+  lua_rawgeti(L, LUA_REGISTRYINDEX, lua_tointeger(L, 2));
+  lua_pushstring(L, m->data); lua_pushstring(L, m->topic);
+  lua_call(L, 2, 0);
+  return 0;
+}
 static int t_bus_event(lua_State* L) {
   CallCtx* c = (CallCtx*)lua_touserdata(L, 1);
   lua_rawgeti(L, LUA_REGISTRYINDEX, c->ref);
@@ -811,12 +839,15 @@ static int t_open_libs(lua_State* L) {
   static const luaL_Reg uiF[]   = { {"_new", l_ui_new}, {"_w", l_ui_w}, {"_set", l_ui_set}, {"_page", l_ui_page}, {"_emit", l_ui_emit}, {NULL, NULL} };
   static const luaL_Reg stoF[]  = { {"get", l_storage_get}, {"set", l_storage_set}, {"remove", l_storage_remove}, {"clear", l_storage_clear}, {NULL, NULL} };
   static const luaL_Reg busF[]  = { {"publish", l_bus_publish}, {"subscribe", l_bus_subscribe}, {"unsubscribe", l_bus_unsubscribe}, {NULL, NULL} };
+  static const luaL_Reg mqF[]   = { {"connected", l_mqtt_connected}, {"publish", l_mqtt_publish}, {"subscribe", l_mqtt_subscribe}, {"unsubscribe", l_mqtt_unsubscribe},
+                                    {"sensor", l_mqtt_sensor}, {"set", l_mqtt_set}, {NULL, NULL} };
   static const luaL_Reg i2cF[]  = { {"begin", l_i2c_begin}, {"stop", l_i2c_stop}, {"scan", l_i2c_scan}, {"write", l_i2c_write}, {"read", l_i2c_read},
                                     {"write_read", l_i2c_write_read}, {"write_reg", l_i2c_write_reg}, {"read_reg", l_i2c_read_reg}, {NULL, NULL} };
   static const luaL_Reg drvF[] = { {"open", l_drv_open}, {"list", l_drv_list}, {NULL, NULL} };
   static const luaL_Reg spiF[] = { {"begin", l_spi_begin}, {"stop", l_spi_stop}, {NULL, NULL} };
   static const luaL_Reg osF[] = { {"time", l_os_time}, {"date", l_os_date}, {"clock", l_os_clock}, {"difftime", l_os_difftime}, {NULL, NULL} };
   reg(L, "os", osF);
+  reg(L, "mqtt", mqF);
   reg(L, "spi", spiF);
   reg(L, "drv", drvF); drvRegister(L);
   reg(L, "storage", stoF); reg(L, "bus", busF); reg(L, "i2c", i2cF);
@@ -1153,6 +1184,142 @@ static void busDrain() {
   }
 }
 
+
+// ---------- mqtt ----------
+static int l_mqtt_connected(lua_State* L) { lua_pushboolean(L, mqttc_connected()); return 1; }
+// "~/x" = <base>/x الخاص بهذا الجهاز. wild: يسمح بـ + و#
+static void mqTopic(lua_State* L, int arg, bool wild, char* out) {
+  size_t n; const char* t = luaL_checklstring(L, arg, &n);
+  int w = (t[0] == '~' && t[1] == '/') ? snprintf(out, MQTT_TOPIC_LEN, "%s%s", mqttc_base(), t + 1) : snprintf(out, MQTT_TOPIC_LEN, "%s", t);
+  if (!n || strlen(t) != n || w >= MQTT_TOPIC_LEN) luaL_error(L, "bad topic (1..%d characters)", MQTT_TOPIC_LEN - 1);
+  for (char* p = out; *p; p++) {
+    if ((unsigned char)*p < 0x20) luaL_error(L, "bad topic");
+    if (*p != '+' && *p != '#') continue;
+    bool alone = (p == out || p[-1] == '/') && (p[1] == 0 || (*p == '+' && p[1] == '/'));
+    if (!wild || !alone) luaL_error(L, "bad topic: wildcard not allowed here");
+  }
+}
+// mqtt.publish(topic, value [, retain]) -> true | false (معطّل أو الطابور ممتلئ)
+static int l_mqtt_publish(lua_State* L) {
+  char topic[MQTT_TOPIC_LEN], data[MQTT_DATA_LEN];
+  mqTopic(L, 1, false, topic);
+  int t = lua_type(L, 2);
+  if (t == LUA_TSTRING) {
+    size_t n; const char* s = lua_tolstring(L, 2, &n);
+    if (n >= sizeof(data) || strlen(s) != n) return luaL_error(L, "value too long (max %d bytes of text)", (int)sizeof(data) - 1);
+    memcpy(data, s, n + 1);
+  } else if ((t != LUA_TNUMBER && t != LUA_TBOOLEAN && t != LUA_TTABLE) || !encodeBus(L, 2, data, sizeof(data)))
+    return luaL_error(L, "mqtt value must be number|string|boolean|simple table (max %d bytes)", (int)sizeof(data) - 1);
+  lua_pushboolean(L, mqttc_publish(topic, data, lua_toboolean(L, 3)));
+  return 1;
+}
+// mqtt.subscribe(topic, fn): fn(data, topic)
+static int l_mqtt_subscribe(lua_State* L) {
+  int me_ = idxOf(me(L)); char topic[MQTT_TOPIC_LEN];
+  mqTopic(L, 1, true, topic);
+  luaL_checktype(L, 2, LUA_TFUNCTION);
+  int slot = -1;
+  for (int i = 0; i < LUAENG_MQTT_SUBS; i++) if (mqSubs[i].used && mqSubs[i].owner == me_ && !strcmp(mqSubs[i].topic, topic)) slot = i;
+  bool again = slot >= 0;
+  if (!again) for (int i = 0; i < LUAENG_MQTT_SUBS; i++) if (!mqSubs[i].used) { slot = i; break; }
+  if (slot < 0) return luaL_error(L, "too many MQTT subscriptions (max %d total)", LUAENG_MQTT_SUBS);
+  if (!mqInQ) mqInQ = xQueueCreate(6, sizeof(MqIn));
+  if (!mqInQ) return luaL_error(L, "out of memory");
+  lua_pushvalue(L, 2);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  if (again) luaL_unref(L, LUA_REGISTRYINDEX, mqSubs[slot].ref);
+  xSemaphoreTake(uiMux, portMAX_DELAY);
+  mqSubs[slot].owner = me_; mqSubs[slot].ref = ref; strcpy(mqSubs[slot].topic, topic); mqSubs[slot].used = true;
+  xSemaphoreGive(uiMux);
+  return 0;
+}
+static int l_mqtt_unsubscribe(lua_State* L) {
+  int me_ = idxOf(me(L)); char topic[MQTT_TOPIC_LEN];
+  mqTopic(L, 1, true, topic);
+  for (auto& x : mqSubs) if (x.used && x.owner == me_ && !strcmp(x.topic, topic)) {
+    luaL_unref(L, LUA_REGISTRYINDEX, x.ref);
+    xSemaphoreTake(uiMux, portMAX_DELAY); x.used = false; xSemaphoreGive(uiMux);
+  }
+  return 0;
+}
+// mqtt.sensor(id [, {name=, unit=, class=}]) ثم mqtt.set(id, value): كيان حساس في Home Assistant
+static int l_mqtt_sensor(lua_State* L) {
+  Script* s = me(L); const char* id = luaL_checkstring(L, 1);
+  if (!safeName(id, ID_LEN)) return luaL_error(L, "bad sensor id (letters, digits, _ -; max %d)", ID_LEN - 1);
+  MqSensor n; memset(&n, 0, sizeof(n));
+  n.used = true; n.owner = idxOf(s); strcpy(n.script, s->name); strcpy(n.id, id); strcpy(n.val, "null");
+  if (!lua_isnoneornil(L, 2)) {
+    luaL_checktype(L, 2, LUA_TTABLE);
+    struct { const char* k; char* d; size_t c; } F[] = { { "name", n.name, sizeof n.name }, { "unit", n.unit, sizeof n.unit }, { "class", n.cls, sizeof n.cls } };
+    for (auto& f : F) {
+      lua_getfield(L, 2, f.k);
+      if (lua_type(L, -1) == LUA_TSTRING) strncpy(f.d, lua_tostring(L, -1), f.c - 1);
+      lua_pop(L, 1);
+    }
+  }
+  int slot = -1;
+  for (int i = 0; i < MAX_MQ_SENSORS; i++) if (mqSensors[i].used && mqSensors[i].owner == n.owner && !strcmp(mqSensors[i].id, id)) slot = i;
+  if (slot >= 0) strcpy(n.val, mqSensors[slot].val);
+  else for (int i = 0; i < MAX_MQ_SENSORS; i++) if (!mqSensors[i].used) { slot = i; break; }
+  if (slot < 0) return luaL_error(L, "too many MQTT sensors (max %d total)", MAX_MQ_SENSORS);
+  xSemaphoreTake(uiMux, portMAX_DELAY); mqSensors[slot] = n; xSemaphoreGive(uiMux);
+  return 0;
+}
+static int l_mqtt_set(lua_State* L) {
+  int me_ = idxOf(me(L)); const char* id = luaL_checkstring(L, 1);
+  char val[VAL_LEN]; encodeVal(L, 2, val, sizeof(val));
+  for (auto& x : mqSensors) if (x.used && x.owner == me_ && !strcmp(x.id, id)) {
+    xSemaphoreTake(uiMux, portMAX_DELAY); strcpy(x.val, val); xSemaphoreGive(uiMux);
+    return 0;
+  }
+  return luaL_error(L, "call mqtt.sensor('%s') first", id);
+}
+
+bool luaeng_item(int i, LuaItem* o) {
+  if (!uiMux || i < 0 || i >= LUAENG_MQTT_ITEMS) return false;
+  bool ok = false; memset(o, 0, sizeof(*o));
+  xSemaphoreTake(uiMux, portMAX_DELAY);
+  if (i < MAX_WIDGETS) {
+    const Widget& w = widgets[i];
+    if (w.used && panels[w.panel].used) {
+      const Panel& p = panels[w.panel];
+      ok = true; o->type = w.type; o->panel = w.panel; o->mn = w.mn; o->mx = w.mx;
+      for (int k = 0; k < w.panel; k++) if (panels[k].used && panels[k].owner == p.owner) o->ord++;
+      strcpy(o->script, p.script); strcpy(o->id, w.id); strcpy(o->label, w.label); strcpy(o->val, w.val);
+    }
+  } else {
+    const MqSensor& x = mqSensors[i - MAX_WIDGETS];
+    if (x.used) {
+      ok = true; o->type = LI_SENSOR;
+      strcpy(o->script, x.script); strcpy(o->id, x.id); strcpy(o->label, x.name); strcpy(o->unit, x.unit); strcpy(o->cls, x.cls); strcpy(o->val, x.val);
+    }
+  }
+  xSemaphoreGive(uiMux);
+  return ok;
+}
+bool luaeng_mqtt_sub(int i, char* t) {
+  if (!uiMux) return false;
+  xSemaphoreTake(uiMux, portMAX_DELAY);
+  bool ok = mqSubs[i].used; if (ok) strcpy(t, mqSubs[i].topic);
+  xSemaphoreGive(uiMux);
+  return ok;
+}
+void luaeng_mqtt_in(const char* topic, const char* data) {
+  if (!mqInQ || strlen(topic) >= MQTT_TOPIC_LEN || strlen(data) >= MQTT_DATA_LEN) return;
+  MqIn m = {}; strcpy(m.topic, topic); strcpy(m.data, data);
+  if (xQueueSend(mqInQ, &m, 0) != pdTRUE) logPrintf("[mqtt] scripts are busy, message dropped\n");
+}
+static void mqDrain() {
+  MqIn m;
+  for (int n = 0; mqInQ && n < 6 && xQueueReceive(mqInQ, &m, 0) == pdTRUE; n++)
+    for (auto& x : mqSubs) {
+      if (!x.used || !mqttTopicMatch(x.topic, m.topic)) continue;
+      Script* s = &scripts[x.owner];
+      if (s->state != ST_RUN || !s->L) continue;
+      lua_pushcfunction(s->L, t_mqtt_event); lua_pushlightuserdata(s->L, &m); lua_pushinteger(s->L, x.ref);
+      protectedCall(s, 2);
+    }
+}
 
 // ---------- I2C (ناقل مشترك بين السكريبتات؛ المهمة الوحيدة التي تلمسه هي مهمة المحرك) ----------
 #define I2C_MAX 128
@@ -1772,6 +1939,7 @@ static void engineTask(void*) {
     UiEv ev;
     while (xQueueReceive(evQ, &ev, 0) == pdTRUE) handleEvent(ev);
     busDrain();
+    mqDrain();
     for (auto& s : scripts) if (s.state == ST_RUN) tickScript(&s);
     // تحديث حالة الذاكرة للعرض
   }
@@ -1962,6 +2130,7 @@ bool luaeng_delete(const char* name) {
   Cmd c = {}; c.type = C_DROP; strncpy(c.name, name, NAME_LEN - 1);
   if (!cmdQ || xQueueSend(cmdQ, &c, pdMS_TO_TICKS(200)) != pdTRUE) return false;
   luaeng_set_auto(name, false);
+  mqttc_forget(name);
   String b = String(SCRIPTS_DIR) + "/" + name;
   if (LittleFS.exists(b + ".lua")) LittleFS.remove(b + ".lua");
   if (LittleFS.exists(b + ".page")) LittleFS.remove(b + ".page");

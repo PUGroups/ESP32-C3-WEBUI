@@ -29,6 +29,15 @@ String luaeng_ui_panels_json();
 String luaeng_ui_poll_json(uint32_t since);
 bool luaeng_ui_event(int panel, const char* name, const char* valJson);
 
+// ما يُعرض عبر MQTT: أدوات اللوحات ثم حساسات mqtt.sensor
+#define LUAENG_MQTT_ITEMS 52            // 40 أداة + 12 حساسًا
+#define LUAENG_MQTT_SUBS  8
+enum { LI_LABEL, LI_BUTTON, LI_SWITCH, LI_SLIDER, LI_PROGRESS, LI_INPUT, LI_SENSOR };   // الستة الأولى = ترتيب أنواع الأدوات
+struct LuaItem { uint8_t type, panel, ord; char script[24], id[16], label[24], unit[12], cls[24]; float mn, mx; char val[48]; };
+bool luaeng_item(int i, LuaItem* out);                 // نسخة آمنة من العنصر i أو false
+bool luaeng_mqtt_sub(int i, char* topic64);            // موضوع الاشتراك i أو false
+void luaeng_mqtt_in(const char* topic, const char* data);
+
 // يُنفَّذ في main.cpp
 const char* luaeng_fw_version();
 void logPrintf(const char* fmt, ...);

@@ -792,6 +792,7 @@ export function createLuaScriptRuntime({
     },
     storage: storageApi(name),
     bus: busApi(name),
+    mqtt: { connected: () => false, publish: () => false, subscribe() {}, unsubscribe() {}, sensor() {}, set() {} },   // المحاكي بلا وسيط
     i2c: {
       begin(sda, scl, freq) { hardware.i2cBegin(sda, scl, freq); },
       stop() {},

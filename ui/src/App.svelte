@@ -6,6 +6,7 @@
   import Dashboard from './lib/Dashboard.svelte';
   import Wifi from './lib/Wifi.svelte';
   import Comm from './lib/Comm.svelte';
+  import Mqtt from './lib/Mqtt.svelte';
   import Passwords from './lib/Passwords.svelte';
   import Backup from './lib/Backup.svelte';
   import Terminal from './lib/Terminal.svelte';
@@ -25,6 +26,7 @@
     { id: 'dash', icon: 'activity', label: 'الحالة', admin: false },
     { id: 'wifi', icon: 'wifi', label: 'الواي فاي', admin: true },
     { id: 'comm', icon: 'link', label: 'الاتصال', admin: true },
+    { id: 'mqtt', icon: 'share', label: 'MQTT', admin: true },
     { id: 'pass', icon: 'key', label: 'كلمات المرور', admin: true },
     { id: 'backup', icon: 'save', label: 'نسخ احتياطي', admin: true },
     { id: 'files', icon: 'folder', label: 'الملفات', admin: true },
@@ -68,6 +70,7 @@
     {#if tab === 'dash'}<Dashboard {role} />
     {:else if tab === 'wifi'}<Wifi />
     {:else if tab === 'comm'}<Comm />
+    {:else if tab === 'mqtt'}<Mqtt />
     {:else if tab === 'pass'}<Passwords />
     {:else if tab === 'backup'}<Backup />
     {:else if tab === 'files'}<Files />

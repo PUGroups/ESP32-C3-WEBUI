@@ -963,6 +963,21 @@ app.post('/settings/save_comm', jsonBody, (req, res) => {
   res.sendStatus(200);
 });
 
+// MQTT: المحاكي يحفظ الإعدادات فقط ولا يتصل بوسيط
+app.get('/settings/get_mqtt', (req, res) => {
+  if (!isAdminToken(req)) return res.sendStatus(401);
+  const c = JSON.parse(vfsReadText('/mqtt.json') || '{}');
+  res.json({ en: !!c.en, host: c.host || '', port: c.port || 1883, user: c.user || '', hasPass: !!c.pass, disc: c.disc ?? true, ctl: c.ctl ?? true, state: c.en ? 'connecting' : 'off', base: 'esp32c3/simulator' });
+});
+app.post('/settings/save_mqtt', jsonBody, (req, res) => {
+  if (!isAdminToken(req)) return res.sendStatus(401);
+  const b = req.body || {}, old = JSON.parse(vfsReadText('/mqtt.json') || '{}');
+  const host = String(b.host || ''), port = Number(b.port ?? 1883), user = String(b.user || '');
+  if (/[\s/]/.test(host) || host.length > 64 || !(port >= 1 && port <= 65535) || (b.en && !host)) return res.sendStatus(400);
+  vfsWrite('/mqtt.json', JSON.stringify({ en: !!b.en, host, port, user, pass: user ? (b.pass ?? old.pass ?? '') : '', disc: b.disc ?? true, ctl: b.ctl ?? true }));
+  res.status(200).end();
+});
+
 app.get('/settings/get_pin', (req, res) => {
   if (!isAnyToken(req)) return res.sendStatus(401);
   res.json({ pin: String(getSettings().pinreset || '9') });
