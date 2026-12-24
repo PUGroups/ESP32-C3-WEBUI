@@ -16,3 +16,10 @@ CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT=n
 # في حال استخدام ESP-IDF 6.x يُضاف أيضاً:
 CONFIG_ESP_SYSTEM_MEMPROT=n
 
+# تصغير البرنامج (من 93% إلى نحو 79% من قسم التطبيق). مقيس في CI، ولا يحذف أي ميزة:
+# -Os بدل -Og (وضع التنقيح الافتراضي في ESP-IDF)
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+# assert ما زالت تعمل وتوقف البرنامج عند الخطأ، لكن بلا نص الملف والسطر. للتنقيح: علّق هذا السطر
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+# رسائل ESP-IDF الداخلية: التحذيرات والأخطاء فقط (سجل البرنامج نفسه logPrintf لا يتأثر)
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
