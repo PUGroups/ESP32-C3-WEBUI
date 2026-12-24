@@ -8,12 +8,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { n: base, o: "" }
-          - { n: A_Os, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y" }
-          - { n: B_silent, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y" }
-          - { n: C_features, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n" }
-          - { n: D_logs, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n CONFIG_LOG_DEFAULT_LEVEL_WARN=y" }
-          - { n: E_exc, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n CONFIG_LOG_DEFAULT_LEVEL_WARN=y CONFIG_COMPILER_CXX_EXCEPTIONS=n" }
+          - { n: B, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y" }
+          - { n: ent, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n" }
+          - { n: cert, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n" }
+          - { n: logs, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_LOG_DEFAULT_LEVEL_WARN=y" }
+          - { n: exc, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_COMPILER_CXX_EXCEPTIONS=n" }
+          - { n: nano, o: "CONFIG_COMPILER_OPTIMIZATION_SIZE=y CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y CONFIG_LIBC_NEWLIB_NANO_FORMAT=y" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,9 +24,8 @@ jobs:
           printf '\nbuild_flags = -Wl,-Map,app.map\n' >> platformio.ini
           pio run > build.log 2>&1 || { tail -60 build.log; exit 1; }
           grep -E 'RAM:|Flash:' build.log
-          ls -l .pio/build/*/firmware.bin; ls *.map .pio/build/*/*.map || true
-          cp sdkconfig.esp32-c3-devkitm-1 sdkconfig.out || cp sdkconfig* .
-          pio run -v -t idedata >/dev/null 2>&1 || true
+          python3 tools/zz_map.py $(ls .pio/build/*/*.map | head -1)
+          echo "== cfg"; grep -hE '^CONFIG.*(CXX_EXC|CXX_RTTI|LOG_DEFAULT_LEVEL=|LOG_MAXIMUM_LEVEL=|ENTERPRISE_S|SAE|CERTIFICATE_BUNDLE|LWIP_IPV6=|LWIP_PPP_S|ERR_TO_NAME|PICOLIBC|NANO|ASSERTION|GDBSTUB|COREDUMP_ENABLE|MDNS_|ESP_WIFI_(NAN|FTM|MBO|11|WPS|DPP)|ARDUHAL_LOG)' sdkconfig* | sort -u | head -90
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "size-${{ matrix.n }}", path: "*.map\n.pio/build/*/*.map\n.pio/build/*/firmware.elf\nsdkconfig*\nbuild.log" }
