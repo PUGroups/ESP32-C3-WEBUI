@@ -20,7 +20,7 @@ struct Cfg { bool en, disc, ctl; char host[65]; uint16_t port; char user[65], pa
 static Cfg cfg;
 static char devId[20] = "", base[32] = "", devName[33] = "";
 static WiFiClient net;
-static PubSubClient cli(net);
+static PubSubClient mqc(net);
 static QueueHandle_t outQ = nullptr;
 static volatile bool taskOn = false, reloadReq = false, stopReq = false, stopSleep = false, stopped = false, isUp = false;
 static const char* volatile st = "off";
@@ -79,7 +79,7 @@ static void utf8Trim(char* s) {
   if (!need || n - (i - 1) != need) s[i - 1] = 0;
 }
 
-static bool pub(const char* topic, const char* data, bool retain) { return cli.publish(topic, data, retain); }
+static bool pub(const char* topic, const char* data, bool retain) { return mqc.publish(topic, data, retain); }
 static bool pubBase(const char* sub, const char* data, bool retain) { char t[128]; snprintf(t, sizeof t, "%s/%s", base, sub); return pub(t, data, retain); }
 
 // ---------- اكتشاف Home Assistant ----------
@@ -173,7 +173,7 @@ static bool itemState(const LuaItem& w) {
 
 static void scanItems() {
   bool seen[MAX_ONLINE] = {};
-  for (int i = 0; i < LUAENG_MQTT_ITEMS && cli.connected(); i++) {
+  for (int i = 0; i < LUAENG_MQTT_ITEMS && mqc.connected(); i++) {
     LuaItem w;
     if (!luaeng_item(i, &w)) { defHash[i] = valHash[i] = 0; continue; }
     int k = -1, fr = -1;
@@ -203,10 +203,10 @@ static void syncSubs() {
     if (subbed[i][0]) {
       bool other = false;                                        // سكريبت آخر ما زال مشتركًا في الموضوع نفسه؟
       for (int j = 0; j < LUAENG_MQTT_SUBS; j++) if (j != i && !strcmp(subbed[j], subbed[i])) other = true;
-      if (!other) cli.unsubscribe(subbed[i]);
+      if (!other) mqc.unsubscribe(subbed[i]);
       subbed[i][0] = 0;
     }
-    if (want[0] && cli.subscribe(want)) strcpy(subbed[i], want);
+    if (want[0] && mqc.subscribe(want)) strcpy(subbed[i], want);
   }
 }
 
@@ -274,9 +274,9 @@ static void goDown(const char* why) { isUp = false; st = why; }
 static bool tryConnect() {
   if (strcmp(st, "bad_login") && strcmp(st, "unreachable") && strcmp(st, "error")) st = "connecting";
   char will[48]; snprintf(will, sizeof will, "%s/status", base);
-  cli.setServer(cfg.host, cfg.port);
-  if (!cli.connect(devId, cfg.user[0] ? cfg.user : nullptr, cfg.user[0] ? cfg.pass : nullptr, will, 1, true, "offline")) {
-    int c = cli.state();
+  mqc.setServer(cfg.host, cfg.port);
+  if (!mqc.connect(devId, cfg.user[0] ? cfg.user : nullptr, cfg.user[0] ? cfg.pass : nullptr, will, 1, true, "offline")) {
+    int c = mqc.state();
     const char* why = (c == MQTT_CONNECT_BAD_CREDENTIALS || c == MQTT_CONNECT_UNAUTHORIZED) ? "bad_login" : c < 0 ? "unreachable" : "error";
     if (strcmp(st, why)) logPrintf("[mqtt] %s:%u %s (%d)\n", cfg.host, cfg.port, why, c);      // مرة لكل سبب، لا كل محاولة
     goDown(why);
@@ -290,8 +290,8 @@ static bool tryConnect() {
   if (cfg.disc) deviceDiscovery();
   if (cfg.ctl) {
     char t[48];
-    snprintf(t, sizeof t, "%s/ui/+/+/set", base); cli.subscribe(t);
-    snprintf(t, sizeof t, "%s/cmd/restart", base); cli.subscribe(t);
+    snprintf(t, sizeof t, "%s/ui/+/+/set", base); mqc.subscribe(t);
+    snprintf(t, sizeof t, "%s/cmd/restart", base); mqc.subscribe(t);
   }
   subAt = millis(); teleAt = scanAt = millis();
   isUp = true; st = "connected";
@@ -300,36 +300,36 @@ static bool tryConnect() {
 }
 static void drainOut() {
   OutMsg m;
-  while (cli.connected() && xQueueReceive(outQ, &m, 0) == pdTRUE) pub(m.topic, m.data, m.retain);
+  while (mqc.connected() && xQueueReceive(outQ, &m, 0) == pdTRUE) pub(m.topic, m.data, m.retain);
 }
 static bool due(uint32_t at) { return (int32_t)(millis() - at) >= 0; }
 
 static void mqttTask(void*) {
-  cli.setBufferSize(BUF_SIZE); cli.setCallback(onMessage); cli.setKeepAlive(30); cli.setSocketTimeout(5);
+  mqc.setBufferSize(BUF_SIZE); mqc.setCallback(onMessage); mqc.setKeepAlive(30); mqc.setSocketTimeout(5);
   loadCfg();
   for (;;) {
     if (stopReq) {
-      if (cfg.en && stopSleep && !cli.connected() && WiFi.status() == WL_CONNECTED) tryConnect();
-      if (cli.connected()) {
+      if (cfg.en && stopSleep && !mqc.connected() && WiFi.status() == WL_CONNECTED) tryConnect();
+      if (mqc.connected()) {
         drainOut(); scanItems();
         if (!stopSleep) pubBase("status", "offline", true);
-        cli.disconnect();
+        mqc.disconnect();
       }
       isUp = false; stopped = true;
       for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
     }
     if (reloadReq) {
       reloadReq = false;
-      if (cli.connected()) { pubBase("status", "offline", true); cli.disconnect(); }
+      if (mqc.connected()) { pubBase("status", "offline", true); mqc.disconnect(); }
       goDown("off"); loadCfg(); backoff = 0; nextTry = millis();
     }
     if (!cfg.en) { goDown("off"); vTaskDelay(pdMS_TO_TICKS(200)); continue; }
-    if (WiFi.status() != WL_CONNECTED) { if (isUp) cli.disconnect(); goDown("no_wifi"); nextTry = millis(); vTaskDelay(pdMS_TO_TICKS(300)); continue; }
-    if (!cli.connected()) {
+    if (WiFi.status() != WL_CONNECTED) { if (isUp) mqc.disconnect(); goDown("no_wifi"); nextTry = millis(); vTaskDelay(pdMS_TO_TICKS(300)); continue; }
+    if (!mqc.connected()) {
       if (isUp) { logPrintf("[mqtt] connection lost\n"); goDown("connecting"); nextTry = millis() + 1000; }
       if (!due(nextTry) || !tryConnect()) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     }
-    cli.loop();
+    mqc.loop();
     drainOut();
     if (due(scanAt)) { scanAt = millis() + SCAN_MS; syncSubs(); scanItems(); }
     if (due(teleAt)) {
@@ -339,11 +339,11 @@ static void mqttTask(void*) {
     if (!forgetting[0]) {
       portENTER_CRITICAL(&fMux); strcpy(forgetting, forgetName); forgetName[0] = 0; portEXIT_CRITICAL(&fMux);
       if (forgetting[0]) {
-        char t[96]; snprintf(t, sizeof t, HA_PREFIX "/+/%s/+/config", devId); cli.subscribe(t);
+        char t[96]; snprintf(t, sizeof t, HA_PREFIX "/+/%s/+/config", devId); mqc.subscribe(t);
         forgetUntil = millis() + 3000;
       }
     } else if (due(forgetUntil)) {
-      char t[96]; snprintf(t, sizeof t, HA_PREFIX "/+/%s/+/config", devId); cli.unsubscribe(t);
+      char t[96]; snprintf(t, sizeof t, HA_PREFIX "/+/%s/+/config", devId); mqc.unsubscribe(t);
       snprintf(t, sizeof t, "ui/%s/avail", forgetting); pubBase(t, "", true);
       forgetting[0] = 0;
     }
