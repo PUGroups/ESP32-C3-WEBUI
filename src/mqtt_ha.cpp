@@ -155,7 +155,7 @@ static bool itemDiscovery(LuaItem& w) {
   }
   else if (w.type == LI_PROGRESS) d["unit_of_meas"] = "%";
   else if (w.type == LI_SENSOR) {
-    if (w.unit[0]) { d["unit_of_meas"] = w.unit; d["stat_cla"] = "measurement"; }
+    if (w.unit[0]) { d["unit_of_meas"] = w.unit; d["stat_cla"] = strcmp(w.cls, "energy") ? "measurement" : "total_increasing"; }   // الطاقة عدّاد متراكم
     if (w.cls[0]) d["dev_cla"] = w.cls;
   }
   return sendDiscovery(comp, obj, d);
@@ -163,8 +163,9 @@ static bool itemDiscovery(LuaItem& w) {
 
 // القيمة محفوظة كنص JSON؛ في MQTT نرسل النص بلا علامات اقتباس
 static bool itemState(const LuaItem& w) {
-  if (w.type == LI_BUTTON || !strcmp(w.val, "null") || !w.val[0]) return true;
-  JsonDocument d; const char* v = w.val;
+  bool none = !strcmp(w.val, "null") || !w.val[0];
+  if (w.type == LI_BUTTON || (none && w.type != LI_SENSOR)) return true;
+  JsonDocument d; const char* v = none ? "None" : w.val;            // None = «غير معروف» في Home Assistant
   if (w.val[0] == '"') { if (deserializeJson(d, w.val) || !d.is<const char*>()) return true; v = d.as<const char*>(); }
   char key[32], t[128]; itemKey(w, key, sizeof key);
   snprintf(t, sizeof t, "ui/%s/%s/state", key, w.id);

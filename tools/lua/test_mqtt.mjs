@@ -84,5 +84,20 @@ d.cmd('run ro local p=ui.panel("x") p:switch("s","S",function(v) log("changed") 
 ok('switching control back on replaces the entity', await until(() => cfg('switch', 0, 'ro__s') && !cfg('binary_sensor', 0, 'ro__s')));
 d.cmd('reboot'); ok('reboot announces offline', await until(() => ret.get(B + '/status') === 'offline'));
 d.p.kill();
+
+// تطبيقات الحساسات في المتجر: قيمها تصل إلى Home Assistant
+d = start('good'); await wait(2500);
+const apps = new URL('../../drivers/apps/', import.meta.url).pathname;
+const APPS = { sht_monitor: { t: '21.5', h: '40.25' }, aht_dash: { t: '21.5', h: '40.25' }, bme_monitor: { t: '21.5', p: '1013.25', h: '40.25' }, light_meter: { l: '123.4' },
+  weather_station: { t: '21.5', h: '40.25', l: '123.4' }, tilt_level: { pitch: '0.0', roll: '45.0' }, power_meter: { v: '12', i: '500', w: '6' } };
+for (const [n, want] of Object.entries(APPS)) {
+  d.cmd(`file ${n} ${apps}${n}.lua`);
+  ok('app ' + n, await until(() => Object.entries(want).every(([k, v]) => Number(ret.get(`${B}/ui/${n}/${k}/state`)) === Number(v) && cfg('sensor', 0, `${n}__${k}`)), 14000));
+  if (n !== 'power_meter') d.cmd('stop ' + n);
+}
+ok('energy is a cumulative counter', cfg('sensor', 0, 'power_meter__e')?.stat_cla === 'total_increasing' && Number(ret.get(B + '/ui/power_meter/e/state')) > 0);
+d.cmd('simfail');
+ok('failed reading becomes unknown', await until(() => ret.get(B + '/ui/power_meter/v/state') === 'None', 14000) && !(await d.log()).includes('ERROR'));
+d.p.kill();
 console.log(`${count - bad}/${count} passed`);
 process.exit(bad ? 1 : 0);

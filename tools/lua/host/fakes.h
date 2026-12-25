@@ -24,8 +24,11 @@ static uint8_t*stk;struct Tk{void(*f)(void*);};static void*tr(void*p){((Tk*)p)->
 // المكدس المقيس هو مكدس مهمة Lua وحدها
 void xTaskCreate(void(*f)(void*),const char*n,int,void*,int,void*){pthread_attr_t a;pthread_attr_init(&a);void*m;posix_memalign(&m,4096,STK);if(!strcmp(n,"lua"))stk=(uint8_t*)m;pthread_attr_setstack(&a,m,STK);pthread_t t;pthread_create(&t,&a,tr,new Tk{f});}
 uint8_t*xTaskGetStackStart(void*){return stk;}
-DrvEntry A,B;DrvEntry*drv_acquire(const char*n){return !strcmp(n,"a")?&A:!strcmp(n,"b")?&B:0;}void drv_release(DrvEntry*){}int drv_snapshot(DrvBrief*,int){return 0;}
-int drv_vm_open(DrvEntry*,const drv_kv_t*,int,uint32_t*c){*c=1;return 0;}int drv_vm_invoke(DrvEntry*,int,uint32_t,const drv_val_t*,int,drv_val_t*,int*n){*n=0;return 0;}void drv_vm_close(DrvEntry*,uint32_t){}
+// حساسات وهمية تعيد قيمًا ثابتة بوحدات الدرايفرات الحقيقية (g_simFail: فشل القراءة)
+struct Sim{const char*name;std::vector<int>v;DrvEntry e;};static bool g_sims=false;static volatile bool g_simFail=false;
+static Sim sims[]={{"sht31",{2150,4025}},{"aht20",{2150,4025}},{"bme280",{2150,101325,4025}},{"bh1750",{1234}},{"ina219",{12000,500,6000}},{"mpu6050",{0,1000,1000,0,0,0,0}}};
+DrvEntry A,B;DrvEntry*drv_acquire(const char*n){for(auto&s:sims)if(g_sims&&!strcmp(n,s.name)){s.e.ops.nmethods=1;s.e.ops.methods[0]={"read","",0};strcpy(s.e.name,s.name);return &s.e;}return !strcmp(n,"a")?&A:!strcmp(n,"b")?&B:0;}void drv_release(DrvEntry*){}int drv_snapshot(DrvBrief*,int){return 0;}
+int drv_vm_open(DrvEntry*,const drv_kv_t*,int,uint32_t*c){*c=1;return 0;}int drv_vm_invoke(DrvEntry*d,int,uint32_t,const drv_val_t*,int,drv_val_t*r,int*n){*n=0;for(auto&s:sims)if(d==&s.e){if(g_simFail)return 5;for(int x:s.v){r[*n].type=DRV_INT;r[(*n)++].v.i=x;}}return 0;}void drv_vm_close(DrvEntry*,uint32_t){}
 bool run(const char*n,const char*c){return luaeng_run(n,c,strlen(c));}
 void w(int ms){usleep(ms*1000);}
 const char* luaeng_fw_version(){return "t";}

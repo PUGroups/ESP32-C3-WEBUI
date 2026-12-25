@@ -11,11 +11,22 @@ local function ensure()
   dev = d
   return dev
 end
+-- Home Assistant (إن كان MQTT مفعّلًا): آخر القيم كل 5 ثوانٍ؛ nil = قراءة فاشلة تظهر «غير معروفة»
+local last = {}
+if mqtt then
+  mqtt.sensor("t", {name = "Temperature", unit = "°C", class = "temperature"})
+  mqtt.sensor("p", {name = "Pressure", unit = "hPa", class = "atmospheric_pressure"})
+  mqtt.sensor("h", {name = "Humidity", unit = "%", class = "humidity"})
+  timer.every(5000, function()
+    for _, id in ipairs({"t", "p", "h"}) do mqtt.set(id, last[id]) end
+  end)
+end
 timer.every(3000, function()
   local s = ensure()
   if not s then return end
   local t, pr, h = s:read()
-  if not t then p:emit("err", tostring(pr)) return end
+  if not t then last = {} p:emit("err", tostring(pr)) return end
+  last = {t = t / 100, p = pr / 100, h = h / 100}
   p:emit("t", t / 100)
   p:emit("p", pr / 100)
   p:emit("h", h / 100)
