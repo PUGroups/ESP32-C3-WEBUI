@@ -1045,7 +1045,20 @@ void setupServerWeb() {
   // التزام سياسة نفس المصدر (same-origin) بدلاً من السماح لأي نطاق خارجي بالوصول للواجهات المحمية
   server.serveStatic("/", LittleFS.c, "/app").setDefaultFile("index.html");
 
-  // --- Login API ---
+  // --- إعادة ضبط كلمة المرور: تتطلب ضغط الزر الفيزيائي (GPIO من إعداد pinreset) خلال 30 ثانية ---
+  server.on("/login/reset_request", HTTP_POST, [](AsyncWebServerRequest *request){
+    int pin = resetPinNumber(), use = luaeng_pin_use(pin);
+    if (use == 2) { request->send(409, "application/json", "{\"error\":\"pin in use\"}"); return; }   // خرج سكريبت قد يبدو كضغطة زر
+    resetPin = pin; resetDone = false; resetSawHigh = false; resetHold = use == 1; resetLowSince = 0;
+    resetWaitUntil = millis() + 30000; if (!resetWaitUntil) resetWaitUntil = 1;
+    if (!resetHold) pinMode(pin, INPUT_PULLUP);      // إعادة ضبط دبوس I2C من طلب بلا مصادقة تعطّل كل الدرايفرات
+    logPrintf("Password reset requested: press GPIO%d within 30s\n", pin);
+    char res[64];
+    snprintf(res, sizeof(res), "{\"pin\":%d,\"seconds\":30,\"hold\":%s}", pin, resetHold ? "true" : "false");
+    request->send(200, "application/json", res);
+  });
+
+  // --- Login API --- (بعد /login/reset_request: المكتبة تطابق /login مع كل ما تحته، وأول معالج مسجَّل يفوز)
   server.on("/login", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL,
   [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
     if (!collectBody(request, data, len, index, total, 512)) return;
@@ -1092,19 +1105,6 @@ void setupServerWeb() {
 
   server.on("/logout", HTTP_POST, [](AsyncWebServerRequest *request) {
     request->send(sessionOk(request, ROLE_ADMIN | ROLE_USER, true) ? 200 : 401);
-  });
-
-  // --- إعادة ضبط كلمة المرور: تتطلب ضغط الزر الفيزيائي (GPIO من إعداد pinreset) خلال 30 ثانية ---
-  server.on("/login/reset_request", HTTP_POST, [](AsyncWebServerRequest *request){
-    int pin = resetPinNumber(), use = luaeng_pin_use(pin);
-    if (use == 2) { request->send(409, "application/json", "{\"error\":\"pin in use\"}"); return; }   // خرج سكريبت قد يبدو كضغطة زر
-    resetPin = pin; resetDone = false; resetSawHigh = false; resetHold = use == 1; resetLowSince = 0;
-    resetWaitUntil = millis() + 30000; if (!resetWaitUntil) resetWaitUntil = 1;
-    if (!resetHold) pinMode(pin, INPUT_PULLUP);      // إعادة ضبط دبوس I2C من طلب بلا مصادقة تعطّل كل الدرايفرات
-    logPrintf("Password reset requested: press GPIO%d within 30s\n", pin);
-    char res[64];
-    snprintf(res, sizeof(res), "{\"pin\":%d,\"seconds\":30,\"hold\":%s}", pin, resetHold ? "true" : "false");
-    request->send(200, "application/json", res);
   });
 
   server.on("/login/reset_status", HTTP_GET, [](AsyncWebServerRequest *request){
