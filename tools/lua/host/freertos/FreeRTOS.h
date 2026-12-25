@@ -16,6 +16,9 @@ typedef std::recursive_mutex*SemaphoreHandle_t;typedef std::recursive_mutex port
 #define pdMS_TO_TICKS(x) (x)
 inline SemaphoreHandle_t xSemaphoreCreateMutex(){return new std::recursive_mutex;}
 inline void xSemaphoreTake(SemaphoreHandle_t m,uint32_t){m->lock();}inline void xSemaphoreGive(SemaphoreHandle_t m){m->unlock();}
+inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(){return new std::recursive_mutex;}
+#define xSemaphoreTakeRecursive xSemaphoreTake
+#define xSemaphoreGiveRecursive xSemaphoreGive
 struct Q{std::mutex m;std::deque<std::vector<char>>d;size_t n,sz;};typedef Q*QueueHandle_t;
 inline Q*xQueueCreate(size_t n,size_t s){Q*q=new Q;q->n=n;q->sz=s;return q;}
 inline int xQueueSend(Q*q,const void*p,uint32_t){std::lock_guard<std::mutex>l(q->m);if(q->d.size()>=q->n)return 0;q->d.emplace_back((const char*)p,(const char*)p+q->sz);return 1;}
