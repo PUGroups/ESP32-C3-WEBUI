@@ -163,6 +163,7 @@ static uint32_t uptimeSec() { return (uint32_t)(esp_timer_get_time() / 1000000UL
 #define OTA_MAX_CRASH  5
 static bool otaTrial = false, otaRolledBack = false;
 static void otaArm() {
+  otaTrial = false;                                               // لا تؤكّد النسخة الحالية فوق سجل الجديدة
   const esp_partition_t* next = esp_ota_get_boot_partition();     // Update.end جعله قسم الإقلاع
   Preferences p; if (!next || !p.begin("ota", false)) return;
   p.putUInt("trial", next->address); p.putUInt("crash", 0); p.putBool("rolled", false);
@@ -1782,7 +1783,8 @@ void setup() {
 }
 
 void loop() {
-  if (otaTrial && millis() > OTA_CONFIRM_MS) otaConfirm();
+  static const uint32_t loopT0 = millis();         // من بدء العمل الفعلي: setup قد تستغرق دقيقة في تجربة شبكات الواي فاي
+  if (otaTrial && millis() - loopT0 > OTA_CONFIRM_MS) otaConfirm();
   if (sleepAt && (int32_t)(millis() - sleepAt) >= 0) { sleepAt = 0; doDeepSleep(); }
   if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; mqttc_shutdown(false); luaeng_shutdown(true); ESP.restart(); }
   if (mdnsApplyPending) { mdnsApplyPending = false; loadHost(); startMdns(); }
