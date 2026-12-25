@@ -4,7 +4,7 @@
 #include <ArduinoJson.h>
 #include <WiFi.h>
 #include <esp_sntp.h>
-#include <math.h>
+#include <cmath>
 #include <time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -105,7 +105,7 @@ static bool sampleAll() {
     if (!luaeng_item(i, &w) || w.type != LI_SENSOR) continue;
     any = true;
     char* e; float x = strtof(w.val, &e);
-    if (e == w.val || *e || !isfinite(x)) continue;               // نص أو null
+    if (e == w.val || *e || !std::isfinite(x)) continue;               // نص أو null
     Series* s = seriesFor(w);
     if (s) { s->sum += x; s->n++; }
   }
@@ -188,7 +188,7 @@ bool history_data_json(const char* key, String& out) {
     char b[64]; snprintf(b, sizeof b, "{\"step\":%d,\"age\":%u,\"timed\":%s,\"v\":[", HIST_STEP, (unsigned)ageOf(s), s.timed ? "true" : "false"); out = b;
     for (int i = 0; i < s.count; i++) {
       float x = at(s, i);
-      if (isfinite(x)) snprintf(b, sizeof b, "%s%.6g", i ? "," : "", (double)x); else snprintf(b, sizeof b, "%snull", i ? "," : "");
+      if (std::isfinite(x)) snprintf(b, sizeof b, "%s%.6g", i ? "," : "", (double)x); else snprintf(b, sizeof b, "%snull", i ? "," : "");
       out += b;
     }
     out += "]}";
