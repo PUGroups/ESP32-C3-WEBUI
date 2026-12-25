@@ -487,8 +487,8 @@
         "ina219"
       ],
       "file": "power_meter.lua",
-      "size": 1383,
-      "sha256": "63cd477c257c836bc026bb8a6a085d4c519e8aa4fb4dcca3406ae4c4bef6ae51",
+      "size": 1372,
+      "sha256": "30f3661b4613e208a2d131a28ab36bc7abc332cd96b95c8f1b815321b7b08a10",
       "page_file": "power_meter.html",
       "page_size": 2467,
       "page_sha256": "820bd0f44243550b08d90191ad70e0d1c1d7cebeb216c5ecad5e52a1acaf8c46"

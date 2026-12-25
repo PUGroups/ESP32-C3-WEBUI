@@ -11,7 +11,7 @@ local function ensure()
   dev = d
   return dev
 end
-local mwh, last = 0, nil
+local mwh = 0
 p:on("reset", function() mwh = 0 end)
 -- Home Assistant (إن كان MQTT مفعّلًا): آخر القيم كل 5 ثوانٍ؛ nil = قراءة فاشلة تظهر «غير معروفة»
 local last = {}
