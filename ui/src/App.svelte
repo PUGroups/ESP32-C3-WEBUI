@@ -7,6 +7,7 @@
   import Wifi from './lib/Wifi.svelte';
   import Comm from './lib/Comm.svelte';
   import Mqtt from './lib/Mqtt.svelte';
+  import History from './lib/History.svelte';
   import Passwords from './lib/Passwords.svelte';
   import Backup from './lib/Backup.svelte';
   import Terminal from './lib/Terminal.svelte';
@@ -33,6 +34,7 @@
     { id: 'term', icon: 'terminal', label: 'الطرفية', admin: true },
     { id: 'lab', icon: 'flask', label: 'مختبر Lua', admin: true },
     { id: 'drivers', icon: 'store', label: 'متجر التطبيقات', admin: true },
+    { id: 'hist', icon: 'wave', label: 'السجل' },
     { id: 'panels', icon: 'layout', label: 'اللوحات', admin: true },
     { id: 'ota', icon: 'upload', label: 'تحديث', admin: true }
   ];
@@ -77,6 +79,7 @@
     {:else if tab === 'term'}<Terminal />
     {:else if tab === 'lab'}<Lab go={(id) => (tab = id)} />
     {:else if tab === 'drivers'}<Drivers go={(id) => (tab = id)} />
+    {:else if tab === 'hist'}<History />
     {:else if tab === 'panels'}<Panels />
     {:else if tab === 'ota'}<Ota />
     {/if}

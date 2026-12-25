@@ -5,6 +5,12 @@
 #include <fstream>
 #include <sstream>
 #include "fakes.h"
+#include "history.h"
+static uint32_t T=1800000000u;static uint32_t fakeNow(){return T;}static uint32_t noTime(){return 0;}
+static std::string data(){String o;return history_data_json("h__t",o)?o.s:"none";}
+static std::string vals(){auto s=data();auto i=s.find('[');return i==std::string::npos?s:s.substr(i);}
+static bool sensor(){run("h","mqtt.sensor('t',{name='T',unit='C'}) mqtt.set('t',20) bus.subscribe('v',function(v) mqtt.set('t',v) end)");return started("h");}
+static void setv(const char*v){luaeng_bus_publish("v",v);w(80);}
 struct Case{const char*name;std::function<void()>pre;std::function<bool()>body;};
 static void autorun(const char*wake){disk["/scripts/autorun.txt"]="s\n";disk["/scripts/s.lua"]="log('hi')";disk["/scripts/.boot"]="3";WR=wake;}
 int main(int ac,char**av){
@@ -27,6 +33,18 @@ int main(int ac,char**av){
  {"driver method on another driver's handle",no,[]{run("m","local a=drv.open('a') local b=drv.open('b') log(a.z(b)) log(a:x())");return until([]{return has("nil\tbad_args")&&has("[m] true");});}},
  {"mqtt API is safe while MQTT is off",no,[]{run("q","log(mqtt.connected(),mqtt.publish('a/b',1)) mqtt.sensor('t',{unit='C'}) mqtt.set('t',2.5) mqtt.subscribe('~/x',function() end) mqtt.unsubscribe('~/x') log(pcall(mqtt.publish,'a/#',1)) log(pcall(mqtt.set,'zz',1))");return until([]{return has("[q] false\tfalse")&&has("wildcard not allowed")&&has("mqtt.sensor('zz')")&&has("[q] started");});}},
  {"mqtt topic matching",no,[]{auto m=mqttTopicMatch;return m("a/b","a/b")&&!m("a/b","a/c")&&!m("a/b","a/bc")&&!m("a/bc","a/b")&&m("a/+/c","a/x/c")&&!m("a/+","a/x/y")&&m("a/#","a/x/y")&&m("a/#","a")&&m("#","z/y")&&!m("a/b/c","a/b")&&m("+/+","a/b")&&!m("+","a/b");}},
+ {"history: averages, gaps, reload, delete",[]{history_now=fakeNow;},[]{
+   if(!sensor())return false;history_begin();history_flush();if(vals()!="[20]}")return false;
+   T+=300;setv("30");history_flush();if(vals()!="[20,30]}")return false;
+   T+=900;setv("40");history_flush();if(vals()!="[20,30,null,null,40]}")return false;       // فترتان فائتتان
+   setv("50");history_flush();if(vals()!="[20,30,null,null,50]}")return false;               // الفترة نفسها تُحدَّث
+   setv("null");T+=300;history_flush();if(vals()!="[20,30,null,null,50]}")return false;      // قراءة فاشلة لا تُسجَّل
+   if(history_list_json().s.find("\"unit\":\"C\"")==std::string::npos||!disk.count("/hist/h__t.bin"))return false;
+   auto keep=disk["/hist/h__t.bin"];luaeng_delete("h");if(!until([]{return !luaeng_item(40,new LuaItem);})||(w(60),vals()!="none"))return false;
+   disk["/hist/h__t.bin"]=keep;T+=100*86400;lg.clear();if(!sensor())return false;history_flush();   // بعد غياب طويل: آخر 24 ساعة فقط
+   auto s=vals();return std::count(s.begin(),s.end(),',')==287&&s.substr(s.size()-5)==",20]}";}},
+ {"history: corrupt file and no clock",[]{history_now=noTime;disk["/hist/h__t.bin"]="garbage";},[]{
+   if(!sensor())return false;history_begin();history_flush();setv("21.5");history_flush();return vals()=="[20,21.5]}";}},
  {"autorun survives deep-sleep wakes",[]{autorun("timer");},[]{return until([]{return has("[s] hi");})&&disk["/scripts/autorun.txt"]=="s\n";}},
  {"autorun disabled after quick reboots",[]{autorun("reset");},[]{return until([]{return has("autorun disabled");})&&disk["/scripts/autorun.txt"].empty();}},
  };

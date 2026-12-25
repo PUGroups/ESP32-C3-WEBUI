@@ -1,5 +1,8 @@
 // المفتاح = النص العربي، والقيمة = الترجمة الإنجليزية. أي نص بلا ترجمة يظهر بالعربية.
 export const en = {
+  'السجل': 'History', 'قراءات الحساسات لآخر 24 ساعة، بمتوسط كل 5 دقائق.': 'Sensor readings for the last 24 hours, averaged every 5 minutes.', '{n} س': '{n} h',
+  'لا قراءات بعد. شغّل تطبيق حساس من المتجر، أو استعمل mqtt.sensor في سكريبتك، ثم انتظر 5 دقائق.': 'No readings yet. Run a sensor app from the store, or use mqtt.sensor in your script, then wait 5 minutes.',
+  'الأدنى': 'Min', 'المتوسط': 'Average', 'الأعلى': 'Max', 'جدول': 'Table', 'الوقت': 'Time', 'القيمة': 'Value', 'لا نقاط في هذه الفترة بعد': 'No points in this range yet',
   'معطّل': 'Off', 'لا يوجد اتصال واي فاي': 'No WiFi connection', 'يتصل...': 'Connecting...', 'متصل': 'Connected',
   'اسم المستخدم أو كلمة المرور خاطئة': 'Wrong username or password', 'تعذّر الوصول إلى الوسيط': 'Broker unreachable', 'رفض الوسيط الاتصال': 'Broker refused the connection',
   'أدخل عنوان الوسيط': 'Enter the broker address', 'العنوان بلا مسافات أو //، والمنفذ من 1 إلى 65535': 'Address without spaces or //, port from 1 to 65535',

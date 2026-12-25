@@ -621,6 +621,7 @@ export function createLuaScriptRuntime({
   openDriver,
   storageApi,
   busApi,
+  mqttApi,
   onError
 }) {
   const timers = new Set();
@@ -792,7 +793,7 @@ export function createLuaScriptRuntime({
     },
     storage: storageApi(name),
     bus: busApi(name),
-    mqtt: { connected: () => false, publish: () => false, subscribe() {}, unsubscribe() {}, sensor() {}, set() {} },   // المحاكي بلا وسيط
+    mqtt: mqttApi ? mqttApi(name) : { connected: () => false, publish: () => false, subscribe() {}, unsubscribe() {}, sensor() {}, set() {} },   // المحاكي بلا وسيط
     i2c: {
       begin(sda, scl, freq) { hardware.i2cBegin(sda, scl, freq); },
       stop() {},
