@@ -82,7 +82,7 @@ pio run -t uploadfs  # من جذر المشروع: رفع الواجهة إلى 
 ```
 platformio.ini, sdkconfig.defaults, partitions.csv
 src/
-  main.cpp       # الخادم والمصادقة والإعدادات والواي فاي وmDNS
+  main.cpp       # الإقلاع والحلقة الرئيسية؛ خريطة بقية الملفات في أول app.h
   em.h           # صفحات الطوارئ (مولَّدة gzip، لا تعدّلها يدويًا)
   lua_engine.cpp # محرك Lua وجسر الدرايفرات
   drv_loader.*   # محمّل الدرايفرات الموقّعة (vm/native)
