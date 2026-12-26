@@ -478,6 +478,19 @@ function busApiFor(scriptName) {
   };
 }
 
+// mqtt.sensor في المحاكي: بلا وسيط، لكن القيم تُسجَّل للسجل. النقطة كل 10 ثوانٍ بدل 5 دقائق كي تظهر بسرعة
+const HIST_STEP = 10, sensors = new Map();   // key -> { k, script, label, unit, cur, v[], at }
+function mqttApiFor(scriptName) {
+  return {
+    connected: () => false, publish: () => false, subscribe() {}, unsubscribe() {},
+    sensor(id, o) { const k = `${scriptName}__${id}`; sensors.set(k, { v: [], at: 0, ...sensors.get(k), k, script: scriptName, label: String(o?.name || id), unit: String(o?.unit || ''), cur: null }); },
+    set(id, val) { const s = sensors.get(`${scriptName}__${id}`); if (s) s.cur = typeof val === 'number' && Number.isFinite(val) ? val : null; }
+  };
+}
+setInterval(() => {
+  for (const s of sensors.values()) if (s.at || s.cur !== null) { s.v.push(runningScripts.get(s.script)?.state === 'running' ? s.cur : null); if (s.v.length > 288) s.v.shift(); s.at = Date.now(); }
+}, HIST_STEP * 1000).unref();
+
 function storageApiFor(scriptName) {
   const kvPath = `/scripts/.data/${scriptName}.json`;
   const loadKv = () => {
@@ -641,6 +654,7 @@ function runScript(name, code) {
         openDriver: createDriverInstance,
         storageApi: storageApiFor,
         busApi: busApiFor,
+    mqttApi: mqttApiFor,
         onError: (err) => { throw new Error(err); }
       });
       libRt.env.__export = (v) => { if (v !== null && v !== undefined) modVal = v; };
@@ -650,6 +664,7 @@ function runScript(name, code) {
     openDriver: createDriverInstance,
     storageApi: storageApiFor,
     busApi: busApiFor,
+    mqttApi: mqttApiFor,
     onError: (errMsg) => {
       scriptObj.state = 'error';
       const formatted = errMsg.startsWith(':') ? `[string "${name}"]${errMsg}` : `[string "${name}"]:1: ${errMsg}`;
@@ -1271,6 +1286,7 @@ app.post('/script/delete', (req, res) => {
   if (!isAdminToken(req)) return res.sendStatus(401);
   const name = String(req.query.name || '');
   stopScript(name);
+  for (const [k, s] of sensors) if (s.script === name) sensors.delete(k);
   const set = getAutoList();
   set.delete(name);
   setAutoList(set);
@@ -1299,6 +1315,16 @@ app.get('/ui/panels', (req, res) => {
   res.json({ ver: uiVer, panels: out });
 });
 
+app.get('/history', (req, res) => {
+  if (!isAnyToken(req)) return res.sendStatus(401);
+  res.json([...sensors.values()].map((s) => ({ k: s.k, script: s.script, label: s.label, unit: s.unit, n: s.v.length, live: runningScripts.get(s.script)?.state === 'running' })));
+});
+app.get('/history/data', (req, res) => {
+  if (!isAnyToken(req)) return res.sendStatus(401);
+  const s = sensors.get(String(req.query.k || ''));
+  if (!s) return res.sendStatus(404);
+  res.json({ step: HIST_STEP, age: s.at ? Math.round((Date.now() - s.at) / 1000) : 0, timed: true, v: s.v });
+});
 app.get('/ui/poll', (req, res) => {
   if (!isAdminToken(req)) return res.sendStatus(401);
   const since = Number(req.query.since) || 0;

@@ -3,6 +3,7 @@
 #include "drv_loader.h"
 #include "fs_router.h"
 #include "mqtt_ha.h"
+#include "history.h"
 #include <Wire.h>
 #include <SPI.h>
 #include <ArduinoJson.h>
@@ -1927,6 +1928,7 @@ static void engineTask(void*) {
         if (s) killScript(s);
         String dp = kvPath(c.name);
         if (LittleFS.exists(dp)) LittleFS.remove(dp);
+        history_forget(c.name);                            // بعد الإيقاف كي لا تُسجَّل عينة جديدة
       } else if (c.type == C_STOPALL || c.type == C_SHUTDOWN) {
         for (auto& s : scripts) if (s.state != ST_FREE) killScript(&s);
         if (c.type == C_SHUTDOWN) {

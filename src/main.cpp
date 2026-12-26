@@ -21,6 +21,7 @@ FsRouter gFs;
 #include "lua_engine.h"
 #include "drv_loader.h"
 #include "mqtt_ha.h"
+#include "history.h"
 #include "em.h"           // صفحات الطوارئ المضغوطة (مولَّد من web/*.html)
 #include "sha_util.h"
 #include <string.h>
@@ -80,6 +81,7 @@ const char* wakeReason(int* pin) {
   return "reset";
 }
 static void doDeepSleep() {
+  history_flush();
   mqttc_shutdown(true);                             // قبل المحرك: يرسل آخر القيم المعلّقة
   luaeng_shutdown(false);                          // on_stop وحفظ storage قبل فقدان الذاكرة
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
@@ -1730,6 +1732,17 @@ void setupServerWeb() {
     if (!isAdminToken(request)) { request->send(401); return; }
     request->send(200, "application/json", luaeng_ui_panels_json());
   });
+  // سجل القراءات: المسار الأخص أولًا (/history يطابق أيضًا ما تحته)
+  server.on("/history/data", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!isAnyToken(request)) { request->send(401); return; }
+    String out;
+    if (!request->hasParam("k") || !history_data_json(request->getParam("k")->value().c_str(), out)) { request->send(404); return; }
+    request->send(200, "application/json", out);
+  });
+  server.on("/history", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!isAnyToken(request)) { request->send(401); return; }
+    request->send(200, "application/json", history_list_json());
+  });
   server.on("/ui/poll", HTTP_GET, [](AsyncWebServerRequest *request) {
     if (!isAdminToken(request)) { request->send(401); return; }
     uint32_t since = request->hasParam("since") ? strtoul(request->getParam("since")->value().c_str(), NULL, 10) : 0;
@@ -1779,6 +1792,7 @@ void setup() {
   drv_boot_load();
   mqttc_begin(hostname_);
   luaeng_begin();
+  history_begin();
   server.begin();
 }
 
@@ -1786,7 +1800,7 @@ void loop() {
   static const uint32_t loopT0 = millis();         // من بدء العمل الفعلي: setup قد تستغرق دقيقة في تجربة شبكات الواي فاي
   if (otaTrial && millis() - loopT0 > OTA_CONFIRM_MS) otaConfirm();
   if (sleepAt && (int32_t)(millis() - sleepAt) >= 0) { sleepAt = 0; doDeepSleep(); }
-  if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; mqttc_shutdown(false); luaeng_shutdown(true); ESP.restart(); }
+  if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; history_flush(); mqttc_shutdown(false); luaeng_shutdown(true); ESP.restart(); }
   if (mdnsApplyPending) { mdnsApplyPending = false; loadHost(); startMdns(); }
   if (wifiApplyPending) {
     wifiApplyPending = false;
@@ -1794,6 +1808,7 @@ void loop() {
     applyWiFi();
   }
   retrySta();
+  history_tick();
   if (resetWaitUntil) {
     if ((int32_t)(millis() - resetWaitUntil) >= 0) {
       resetWaitUntil = 0;
@@ -1814,6 +1829,7 @@ void loop() {
   }
   if (restartPending) {
     delay(1000); // أمهل الرد وقتاً ليصل ثم أعد التشغيل
+    history_flush();
     mqttc_shutdown(false);
     luaeng_shutdown(true);
     ESP.restart();
