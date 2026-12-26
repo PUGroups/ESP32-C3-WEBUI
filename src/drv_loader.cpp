@@ -276,6 +276,7 @@ static bool loadBuf(const uint8_t* b, size_t len, size_t fileSize, String* err) 
   if (strcmp(g_mode, "vm") && heap_caps_get_free_size(MALLOC_CAP_EXEC) >= nsz) {      // ذاكرة قابلة للتنفيذ متاحة ← تنفيذ أصلي سريع
     uint8_t* nm = (uint8_t*)heap_caps_aligned_alloc(16, nsz, MALLOC_CAP_EXEC | MALLOC_CAP_INTERNAL);
     if (nm) return loadNative(p, b, fileSize, slot, nm, nsz, err);
+    if (!strcmp(g_mode, "native")) { if (err) *err = "no executable memory (native mode)"; return false; }   // مجزّأة: لا نبدّل الوضع بصمت
   }
   size_t asz = drv_vm_arena_size(p.memLen);
   uint8_t* mem = (uint8_t*)calloc(1, asz);
@@ -388,7 +389,6 @@ bool drv_install(const uint8_t* buf, size_t len, String* err) {
   if (!f || f.write(buf, len) != len) { if (f) f.close(); LittleFS.remove(tmpPath); if (err) *err = "write failed"; return false; }
   f.close();
   if (!loadBuf(buf, len, len, err)) { LittleFS.remove(tmpPath); return false; }
-  if (LittleFS.exists(path)) LittleFS.remove(path);
   if (!LittleFS.rename(tmpPath, path)) { LittleFS.remove(tmpPath); if (err) *err = "write failed"; return false; }
   return true;
 }

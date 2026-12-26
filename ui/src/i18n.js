@@ -1,5 +1,21 @@
 // المفتاح = النص العربي، والقيمة = الترجمة الإنجليزية. أي نص بلا ترجمة يظهر بالعربية.
 export const en = {
+  'معطّل': 'Off', 'لا يوجد اتصال واي فاي': 'No WiFi connection', 'يتصل...': 'Connecting...', 'متصل': 'Connected',
+  'اسم المستخدم أو كلمة المرور خاطئة': 'Wrong username or password', 'تعذّر الوصول إلى الوسيط': 'Broker unreachable', 'رفض الوسيط الاتصال': 'Broker refused the connection',
+  'أدخل عنوان الوسيط': 'Enter the broker address', 'العنوان بلا مسافات أو //، والمنفذ من 1 إلى 65535': 'Address without spaces or //, port from 1 to 65535',
+  'تفعيل MQTT': 'Enable MQTT', 'عنوان الوسيط (Broker)': 'Broker address', 'المنفذ': 'Port', 'محفوظة (اتركها فارغة للإبقاء)': 'Saved (leave empty to keep)',
+  'الظهور تلقائيًا في Home Assistant': 'Show up in Home Assistant automatically', 'السماح بالتحكم عبر MQTT (المفاتيح والأزرار وإعادة التشغيل)': 'Allow control over MQTT (switches, buttons, restart)',
+  'كل أدوات لوحات السكريبتات العاملة تظهر في Home Assistant تلقائيًا. الاتصال غير مشفّر، فاستعمله داخل شبكتك المحلية فقط.': 'Every panel widget of a running script appears in Home Assistant automatically. The connection is not encrypted, so use it only inside your local network.',
+  'الإعداد الأول': 'First-time setup', 'حفظ ومتابعة': 'Save and continue', '8 أحرف على الأقل لكل حقل': 'At least 8 characters in every field',
+  'طويلة جدًا: 64 حرفًا لكلمات المرور و31 لمفتاح الطوارئ': 'Too long: 64 characters for passwords, 31 for the emergency key',
+  'اختر كلمة مرور غير الافتراضية': 'Choose something other than the default', 'استعمل قيمة مختلفة لكل حقل': 'Use a different value in each field',
+  'كلمات المرور الحالية افتراضية ومعروفة للجميع. غيّرها للمتابعة واحفظها في مكان آمن.': 'The current passwords are publicly known defaults. Change them to continue, and keep them somewhere safe.',
+  'آخر تحديث للبرنامج انهار مرارًا، فعاد الجهاز تلقائيًا إلى النسخة السابقة.': 'The last firmware update kept crashing, so the device went back to the previous version.',
+  'زر إعادة الضبط مستعمل من سكريبت يعمل الآن. أوقفه، أو استعمل صفحة الطوارئ /em': 'The reset button pin is in use by a running script. Stop it, or use the emergency page /em',
+  'اضغط زر الجهاز (GPIO {n}) مطوّلًا (ثانيتين) خلال {s} ثانية': 'Hold the device button (GPIO {n}) for 2 seconds, within {s}s',
+  'ما زالت افتراضية ويعرفها الجميع، غيّرها:': 'Still set to the publicly known default, please change:',
+  'كلمات مرور أو مفتاح الطوارئ (/em) ما زالت افتراضية: أي شخص على الشبكة يستطيع الدخول. غيّرها من تبويب كلمات المرور.': 'A password or the emergency key (/em) is still the default: anyone on the network can get in. Change it in the Passwords tab.',
+  'رقم PIN غير صالح: المسموح 0-10 و20 و21': 'Invalid PIN number: allowed 0-10, 20 and 21',
   // App
   'مدير': 'Admin', 'مستخدم': 'User', 'خروج': 'Logout',
   'الحالة': 'Status', 'الواي فاي': 'WiFi', 'الاتصال': 'Connection', 'كلمات المرور': 'Passwords',

@@ -70,6 +70,8 @@
   {:else if name === 'refresh'}
     <path d="M20.5 11.5A8.5 8.5 0 0 0 5.3 6.8L3.5 8.5M3.5 4v4.5H8" stroke={mono ? 'currentColor' : '#22d3ee'} stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
     <path d="M3.5 12.5a8.5 8.5 0 0 0 15.2 4.7l1.8-1.7M20.5 20v-4.5H16" stroke={mono ? 'currentColor' : '#10b981'} stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
+  {:else if name === 'share'}
+    <path d="M6 12 17 6M6 12l11 6" stroke="currentColor" stroke-width="2" fill="none" /><circle cx="6" cy="12" r="3.2" fill="#38bdf8" /><circle cx="18" cy="5.5" r="3.2" fill="#a78bfa" /><circle cx="18" cy="18.5" r="3.2" fill="#34d399" />
   {:else if name === 'globe'}
     <circle cx="12" cy="12" r="9.5" fill={mono ? 'currentColor' : '#0284c7'} />
     <ellipse cx="12" cy="12" rx="4.2" ry="9.3" stroke={mono ? '#fff' : '#7dd3fc'} stroke-width="1.6" />

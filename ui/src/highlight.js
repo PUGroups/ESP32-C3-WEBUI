@@ -19,7 +19,7 @@ function scan(src, re, cls) {
 // ---------- Lua ----------
 const LUA_KW = new Set('and break do else elseif end for function goto if in local not or repeat return then until while'.split(' '));
 const LUA_CONST = new Set(['true', 'false', 'nil']);
-const LUA_LIB = new Set(['gpio', 'adc', 'pwm', 'timer', 'sys', 'ui', 'math', 'string', 'table', 'utf8', 'coroutine']);
+const LUA_LIB = new Set(['gpio', 'adc', 'pwm', 'timer', 'sys', 'ui', 'mqtt', 'math', 'string', 'table', 'utf8', 'coroutine']);
 const LUA_BUILTIN = new Set(['print', 'pcall', 'error', 'assert', 'ipairs', 'pairs', 'next', 'select', 'tonumber', 'tostring', 'type', 'setmetatable', 'getmetatable', 'rawget', 'rawset', 'rawequal', 'rawlen', 'collectgarbage', 'xpcall']);
 const LUA_RE = /--\[(=*)\[[\s\S]*?(?:\]\1\]|$)|--[^\n]*|\[(=*)\[[\s\S]*?(?:\]\2\]|$)|"(?:\\[\s\S]|[^"\\\n])*"?|'(?:\\[\s\S]|[^'\\\n])*'?|\b0[xX][0-9a-fA-F]+\b|\b\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+|[A-Za-z_]\w*|\.\.\.?|[=~<>]=|[+\-*\/%^#<>=]|::/g;
 

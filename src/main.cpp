@@ -8,6 +8,9 @@ FsRouter gFs;
 #include <FS.h>
 #include <ArduinoJson.h>  // Use Version 7.x
 #include <Update.h>
+#include <Preferences.h>
+#include <esp_ota_ops.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
@@ -17,6 +20,7 @@ FsRouter gFs;
 #include <freertos/semphr.h>
 #include "lua_engine.h"
 #include "drv_loader.h"
+#include "mqtt_ha.h"
 #include "em.h"           // صفحات الطوارئ المضغوطة (مولَّد من web/*.html)
 #include "sha_util.h"
 #include <string.h>
@@ -40,10 +44,17 @@ char access_key[97] = "1234";     // مفتاح صفحة الطوارئ /em: ا�
 static char emSess[33] = "";      // رمز جلسة الطوارئ العشوائي (يُولَّد كل إقلاع) ويوضع في الكوكي بدل المفتاح نفسه
 
 // --- Token Store ---
-char Admin_Token[33] = "";
-char User_Token[33] = "";
+// حتى MAX_SESSIONS جلسة معًا (هاتف وحاسوب...)؛ عند الامتلاء تسقط الأقدم استعمالًا
+#define MAX_SESSIONS 8
+enum { ROLE_ADMIN = 1, ROLE_USER = 2 };
+struct Session { char tok[33]; uint8_t role; uint32_t seen; };
+static Session sessions[MAX_SESSIONS];
+static uint32_t sessionClock = 0;
 // --- WiFi is Working 
 volatile bool wifiIsWorking = false;
+static bool staLost = false;              // فشل الاتصال بكل الشبكات المحفوظة: نعيد المحاولة دوريًا
+static uint32_t staRetryAt = 0;
+#define STA_RETRY_MS 120000UL
 // --- النوم العميق (deep sleep): يُنفَّذ مؤجلًا كي يصل ردّ HTTP وتُسجَّل الرسائل ---
 static volatile uint32_t sleepAt = 0;
 static uint32_t sleepSecs = 0, sleepMask = 0;
@@ -69,7 +80,8 @@ const char* wakeReason(int* pin) {
   return "reset";
 }
 static void doDeepSleep() {
-  luaeng_stop_all();
+  mqttc_shutdown(true);                             // قبل المحرك: يرسل آخر القيم المعلّقة
+  luaeng_shutdown(false);                          // on_stop وحفظ storage قبل فقدان الذاكرة
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
   if (sleepSecs) esp_sleep_enable_timer_wakeup((uint64_t)sleepSecs * 1000000ULL);
   if (sleepMask) {
@@ -138,6 +150,56 @@ void logPrintf(const char* fmt, ...) {
 const char* luaeng_fw_version() { return FW_VERSION; }
 
 static uint32_t uptimeSec() { return (uint32_t)(esp_timer_get_time() / 1000000ULL); }
+
+#define DEF_ADMIN "admin123"
+#define DEF_USER  "user123"
+#define DEF_EM    "1234"
+
+// --- الرجوع التلقائي بعد تحديث فاشل ---
+// بعد OTA يبقى البرنامج الجديد "تحت التجربة" حتى يعمل OTA_CONFIRM_MS. إن انهار OTA_MAX_CRASH مرات قبلها نعود إلى القسم السابق.
+// يُحسب الانهيار فقط (panic/watchdog) لا قطع الكهرباء ولا إعادة التشغيل العادية. والحد 5 أعلى من حارس التشغيل
+// التلقائي (3)، كي يُعطَّل السكريبت المتسبب أولًا بدل اتهام البرنامج. لا يحتاج bootloader جديدًا فيعمل مع الأجهزة الحالية.
+#define OTA_CONFIRM_MS 60000UL
+#define OTA_MAX_CRASH  5
+static bool otaTrial = false, otaRolledBack = false;
+static void otaArm() {
+  otaTrial = false;                                               // لا تؤكّد النسخة الحالية فوق سجل الجديدة
+  const esp_partition_t* next = esp_ota_get_boot_partition();     // Update.end جعله قسم الإقلاع
+  Preferences p; if (!next || !p.begin("ota", false)) return;
+  p.putUInt("trial", next->address); p.putUInt("crash", 0); p.putBool("rolled", false);
+  p.end();
+}
+static void otaConfirm() {
+  if (!otaTrial) return;
+  otaTrial = false;
+  Preferences p; if (p.begin("ota", false)) { p.putUInt("trial", 0); p.end(); }
+  logPrintf("Update confirmed\n");
+}
+static void otaBootCheck() {
+  Preferences p; if (!p.begin("ota", false)) return;
+  otaRolledBack = p.getBool("rolled", false);
+  const esp_partition_t* run = esp_ota_get_running_partition();
+  uint32_t trial = p.getUInt("trial", 0);
+  if (trial && run && run->address == trial) {
+    otaTrial = true;
+    esp_reset_reason_t r = esp_reset_reason();
+    if (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT) {
+      uint32_t n = p.getUInt("crash", 0) + 1;
+      p.putUInt("crash", n);
+      if (n >= OTA_MAX_CRASH) {
+        p.putUInt("trial", 0);
+        const esp_partition_t* prev = esp_ota_get_next_update_partition(NULL);
+        if (prev && esp_ota_set_boot_partition(prev) == ESP_OK) {   // يتحقق من سلامة الصورة قبل اختيارها
+          p.putBool("rolled", true); p.end();
+          Serial.println("Update keeps crashing, rolling back");
+          delay(100); ESP.restart();
+        }
+        otaTrial = false;
+      }
+    }
+  }
+  p.end();
+}
 
 // --- Login lockout & password reset (بزر فيزيائي) ---
 static uint8_t  loginFails = 0;
@@ -230,18 +292,33 @@ static bool verifyPassword(const char* plain, const char* stored) {
 }
 
 // الرمز الفارغ مرفوض دائماً (قبل أول تسجيل دخول يكون الرمز فارغاً)
-static bool tokenMatches(AsyncWebServerRequest *request, const char* stored) {
+static bool sessionOk(AsyncWebServerRequest *request, uint8_t roles, bool drop = false) {
     if (!request->hasHeader("User_Token")) return false;
-    char tok[33];
-    portENTER_CRITICAL(&authMux);
-    strlcpy(tok, stored, sizeof(tok));
-    portEXIT_CRITICAL(&authMux);
-    if (tok[0] == '\0') return false;
     const char* g = request->getHeader("User_Token")->value().c_str();
-    return constTimeEq(tok, g);
+    if (strlen(g) != 32) return false;
+    bool ok = false;
+    portENTER_CRITICAL(&authMux);
+    for (auto& s : sessions) if (s.role && (s.role & roles) && constTimeEq(s.tok, g)) {
+      ok = true;
+      if (drop) memset(&s, 0, sizeof(s)); else s.seen = ++sessionClock;
+    }
+    portEXIT_CRITICAL(&authMux);
+    return ok;
 }
-static bool isAdminToken(AsyncWebServerRequest *request) { return tokenMatches(request, Admin_Token); }
-static bool isAnyToken(AsyncWebServerRequest *request)   { return tokenMatches(request, Admin_Token) || tokenMatches(request, User_Token); }
+static void sessionAdd(const char* tok, uint8_t role) {
+    portENTER_CRITICAL(&authMux);
+    Session* pick = &sessions[0];
+    for (auto& s : sessions) { if (!s.role) { pick = &s; break; } if (s.seen < pick->seen) pick = &s; }
+    strlcpy(pick->tok, tok, sizeof(pick->tok)); pick->role = role; pick->seen = ++sessionClock;
+    portEXIT_CRITICAL(&authMux);
+}
+static void sessionDropRoles(uint8_t roles) {
+    portENTER_CRITICAL(&authMux);
+    for (auto& s : sessions) if (s.role & roles) memset(&s, 0, sizeof(s));
+    portEXIT_CRITICAL(&authMux);
+}
+static bool isAdminToken(AsyncWebServerRequest *request) { return sessionOk(request, ROLE_ADMIN); }
+static bool isAnyToken(AsyncWebServerRequest *request)   { return sessionOk(request, ROLE_ADMIN | ROLE_USER); }
 
 // --- Hardware Usage Functions ---
 
@@ -326,9 +403,24 @@ bool updateOrCreateJson(const char* filePath, const char* path, const char* newV
   size_t w = serializeJsonPretty(doc, fileW);
   fileW.close();
   if (w == 0) { LittleFS.remove(tmp); return false; }
-  LittleFS.remove(filePath);
-  if (!LittleFS.rename(tmp, filePath)) { LittleFS.remove(tmp); return false; }
+  if (!LittleFS.rename(tmp, filePath)) { LittleFS.remove(tmp); return false; }   // rename يستبدل القديم دفعة واحدة؛ لا نحذفه قبلها
   return true;
+}
+
+// كتابة نص كاملًا بالطريقة الذرّية نفسها
+static bool writeFileAtomic(const char* path, const char* d, size_t n) {
+  CfgLock _lk;
+  String tmp = String(path) + ".tmp";
+  File f = LittleFS.open(tmp, "w");
+  if (!f) return false;
+  size_t w = f.write((const uint8_t*)d, n);
+  f.close();
+  if (w != n || !LittleFS.rename(tmp, path)) { LittleFS.remove(tmp); return false; }
+  return true;
+}
+static bool writeJsonAtomic(const char* path, JsonVariantConst v) {
+  String s; serializeJson(v, s);
+  return s.length() && writeFileAtomic(path, s.c_str(), s.length());
 }
 
 bool getJson(const char* filePath, const char* path, char* outValue, size_t outValueSize) {
@@ -430,6 +522,7 @@ void applyWiFi() {
   getJson("/settings.json", "0_Obj.wifi.ap_pass", apwifipass, sizeof(apwifipass));
   loadHost();
 
+  staLost = false;
   bool wantSta = (strcmp(wifimode, "STA") == 0 || strcmp(wifimode, "AP_STA") == 0);
   bool wantAp  = !wantSta || strcmp(wifimode, "AP_STA") == 0; // أي قيمة غير معروفة = AP
 
@@ -466,6 +559,8 @@ void applyWiFi() {
       for (int a = 0; a < 20 && WiFi.status() != WL_CONNECTED; a++) delay(500);   // حتى 10 ثوانٍ لكل شبكة
       if (WiFi.status() != WL_CONNECTED) WiFi.disconnect();
     }
+    staLost = WiFi.status() != WL_CONNECTED && cnt > 0;
+    staRetryAt = millis() + STA_RETRY_MS;
     if (WiFi.status() != WL_CONNECTED && !wantAp) {
       logPrintf("STA failed on all saved networks, reverting to recovery mode\n");
       WiFi.mode(WIFI_AP);
@@ -475,6 +570,22 @@ void applyWiFi() {
   startMdns();
   if (WiFi.status() == WL_CONNECTED) logPrintf("WiFi connected: %s\n", WiFi.localIP().toString().c_str());
   wifiIsWorking = false;
+}
+
+// بعد فشل الاتصال (مثل عودة الكهرباء قبل الراوتر): مسح دوري، ولا نعيد الضبط إلا إن ظهرت شبكة محفوظة ولم يكن أحد متصلًا بالـ AP
+static void retrySta() {
+  if (!staLost || wifiIsWorking || (int32_t)(millis() - staRetryAt) < 0) return;
+  staRetryAt = millis() + STA_RETRY_MS;
+  if (WiFi.softAPgetStationNum() > 0) return;
+  wifiIsWorking = true;
+  JsonDocument nd; loadNets(nd);
+  int found = WiFi.scanNetworks(false, false);
+  bool seen = false;
+  for (int k = 0; k < found && !seen; k++)
+    for (JsonObjectConst o : nd.as<JsonArrayConst>()) if (WiFi.SSID(k) == (o["ssid"] | "")) { seen = true; break; }
+  WiFi.scanDelete();
+  wifiIsWorking = false;
+  if (seen) { logPrintf("Saved WiFi is back, reconnecting\n"); wifiApplyPending = true; }
 }
 
 // --- System Initialization ---
@@ -516,6 +627,25 @@ void loadsetting() {
   getJson("/settings.json", "0_Obj.pinreset", pinreset, sizeof(pinreset));
   applyWiFi();
   
+}
+
+// --- MQTT ---
+void mqttTelemetry(JsonDocument& d) {
+  char tb[16]; snprintf(tb, sizeof(tb), "%.1f", (double)temperatureRead());
+  d["temp"] = atof(tb); d["rssi"] = WiFi.RSSI(); d["heap"] = ESP.getFreeHeap(); d["uptime"] = uptimeSec(); d["ip"] = WiFi.localIP().toString();
+}
+void mqttRestartRequested() { logPrintf("Restart requested over MQTT\n"); restartPending = true; }
+static bool cleanText(const char* s, size_t max) { size_t n = strlen(s); if (n > max) return false; for (; *s; s++) if ((unsigned char)*s < 0x20) return false; return true; }
+// يتحقق من إعدادات MQTT وينسخ الحقول المعروفة فقط. pass غير موجود = أبقِ الحالية
+static bool mqttClean(JsonObjectConst in, JsonDocument& out) {
+  JsonDocument old; mqttLoad(old);
+  const char* host = in["host"] | ""; const char* user = in["user"] | "";
+  const char* pass = in["pass"].is<const char*>() ? in["pass"].as<const char*>() : (old["pass"] | "");
+  long port = in["port"] | 1883L; bool en = in["en"] | false;
+  if (!cleanText(host, 64) || strchr(host, ' ') || strchr(host, '/') || !cleanText(user, 64) || !cleanText(pass, 64) || port < 1 || port > 65535 || (en && !*host)) return false;
+  out["en"] = en; out["host"] = host; out["port"] = port; out["user"] = user; out["pass"] = *user ? pass : "";
+  out["disc"] = in["disc"] | true; out["ctl"] = in["ctl"] | true;
+  return true;
 }
 
 // --- Emergency Tools Helper ---
@@ -656,7 +786,10 @@ static String runCommand(String line) {
 }
 
 // --- Password reset (يتطلب ضغط الزر الفيزيائي) ---
-static int resetPinNumber() { return pinreset[0] ? atoi(pinreset) : 9; }
+static bool validResetPin(long p) { return (p >= 0 && p <= 10) || p == 20 || p == 21; }   // 11-17 فلاش، 18-19 USB
+static int resetPinNumber() { long p; return parseLongStrict(String(pinreset), p) && validResetPin(p) ? (int)p : 9; }
+static bool resetHold = false;            // الدبوس مشترك مع I2C: نطلب ضغطًا مطوّلًا ولا نغيّر وضعه
+static uint32_t resetLowSince = 0;
 
 static void doPasswordReset() {
   {
@@ -665,9 +798,7 @@ static void doPasswordReset() {
     if (hashPassword("admin123", ha, sizeof(ha))) updateOrCreateJson("/users.json", "0_Obj.password", ha);
     if (hashPassword("user123", hu, sizeof(hu))) updateOrCreateJson("/users.json", "1_Obj.password", hu);
   }
-  portENTER_CRITICAL(&authMux);
-  Admin_Token[0] = 0; User_Token[0] = 0;
-  portEXIT_CRITICAL(&authMux);
+  sessionDropRoles(ROLE_ADMIN | ROLE_USER);
   loginFails = 0; loginLockUntil = 0;
   logPrintf("Passwords reset to defaults\n");
 }
@@ -890,9 +1021,7 @@ void EmSetupAPI() {
           if (ok) seedDefaultFiles();
         }
         if (ok) {
-          portENTER_CRITICAL(&authMux);
-          Admin_Token[0] = 0; User_Token[0] = 0;
-          portEXIT_CRITICAL(&authMux);
+          sessionDropRoles(ROLE_ADMIN | ROLE_USER);
         }
         AsyncWebServerResponse *response = request->beginResponse(ok ? 200 : 500);
         if (isAuthorizedEm(request)) {refreshSessionEm(response);}
@@ -916,7 +1045,20 @@ void setupServerWeb() {
   // التزام سياسة نفس المصدر (same-origin) بدلاً من السماح لأي نطاق خارجي بالوصول للواجهات المحمية
   server.serveStatic("/", LittleFS.c, "/app").setDefaultFile("index.html");
 
-  // --- Login API ---
+  // --- إعادة ضبط كلمة المرور: تتطلب ضغط الزر الفيزيائي (GPIO من إعداد pinreset) خلال 30 ثانية ---
+  server.on("/login/reset_request", HTTP_POST, [](AsyncWebServerRequest *request){
+    int pin = resetPinNumber(), use = luaeng_pin_use(pin);
+    if (use == 2) { request->send(409, "application/json", "{\"error\":\"pin in use\"}"); return; }   // خرج سكريبت قد يبدو كضغطة زر
+    resetPin = pin; resetDone = false; resetSawHigh = false; resetHold = use == 1; resetLowSince = 0;
+    resetWaitUntil = millis() + 30000; if (!resetWaitUntil) resetWaitUntil = 1;
+    if (!resetHold) pinMode(pin, INPUT_PULLUP);      // إعادة ضبط دبوس I2C من طلب بلا مصادقة تعطّل كل الدرايفرات
+    logPrintf("Password reset requested: press GPIO%d within 30s\n", pin);
+    char res[64];
+    snprintf(res, sizeof(res), "{\"pin\":%d,\"seconds\":30,\"hold\":%s}", pin, resetHold ? "true" : "false");
+    request->send(200, "application/json", res);
+  });
+
+  // --- Login API --- (بعد /login/reset_request: المكتبة تطابق /login مع كل ما تحته، وأول معالج مسجَّل يفوز)
   server.on("/login", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL,
   [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
     if (!collectBody(request, data, len, index, total, 512)) return;
@@ -944,13 +1086,11 @@ void setupServerWeb() {
           if (hashPassword(p, hp, sizeof(hp))) updateOrCreateJson("/users.json", pathP, hp);
         }
         generateToken(token, sizeof(token));
-        portENTER_CRITICAL(&authMux);
-        if (userIdx == 0) strlcpy(Admin_Token, token, sizeof(Admin_Token));
-        else strlcpy(User_Token, token, sizeof(User_Token));
-        portEXIT_CRITICAL(&authMux);
+        sessionAdd(token, userIdx == 0 ? ROLE_ADMIN : ROLE_USER);
         JsonDocument resDoc;
         resDoc["token"] = token;
         resDoc["role"] = u;
+        if (userIdx == 0 && strcmp(p, DEF_ADMIN) == 0) resDoc["mustChange"] = true;   // الواجهة تفرض شاشة الإعداد الأول
         String res; serializeJson(resDoc, res);
         loginFails = 0; loginLockUntil = 0;
         logPrintf("Login ok: %s\n", u);
@@ -963,17 +1103,8 @@ void setupServerWeb() {
     request->send(401);
   });
 
-  // --- إعادة ضبط كلمة المرور: تتطلب ضغط الزر الفيزيائي (GPIO من إعداد pinreset) خلال 30 ثانية ---
-  server.on("/login/reset_request", HTTP_POST, [](AsyncWebServerRequest *request){
-    int pin = resetPinNumber();
-    if (pin < 0 || pin > 21 || pin == 18 || pin == 19) { request->send(400, "application/json", "{\"error\":\"bad pin\"}"); return; }
-    resetPin = pin; resetDone = false; resetSawHigh = false;
-    resetWaitUntil = millis() + 30000; if (!resetWaitUntil) resetWaitUntil = 1;
-    pinMode(pin, INPUT_PULLUP);
-    logPrintf("Password reset requested: press GPIO%d within 30s\n", pin);
-    char res[48];
-    snprintf(res, sizeof(res), "{\"pin\":%d,\"seconds\":30}", pin);
-    request->send(200, "application/json", res);
+  server.on("/logout", HTTP_POST, [](AsyncWebServerRequest *request) {
+    request->send(sessionOk(request, ROLE_ADMIN | ROLE_USER, true) ? 200 : 401);
   });
 
   server.on("/login/reset_status", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -1000,9 +1131,7 @@ void setupServerWeb() {
           if (!*ss || strlen(ss) > 32 || strlen(pw) > 63 || (int)out.size() >= MAX_NETS) continue;
           JsonObject o = out.add<JsonObject>(); o["ssid"] = ss; o["pass"] = pw;
         }
-        File nf = LittleFS.open(NETS_FILE, "w");
-        if (!nf) { request->send(500); return; }
-        serializeJson(nd, nf); nf.close();
+        if (!writeJsonAtomic(NETS_FILE, nd)) { request->send(500); return; }
         doc["ssid"] = out.size() ? (const char*)(out[0]["ssid"] | "") : "";
         doc["pass"] = out.size() ? (const char*)(out[0]["pass"] | "") : "";
       }
@@ -1028,39 +1157,51 @@ void setupServerWeb() {
         request->send(400); return;
       }
     } else if (type == 2) { // Pin
-      if (!updateOrCreateJson("/settings.json", "0_Obj.pinreset", doc["pin"])) { request->send(400); return; }
+      String ps = doc["pin"].is<const char*>() ? String(doc["pin"].as<const char*>()) : String(doc["pin"] | -1L);
+      long pn; ps.trim();
+      if (!parseLongStrict(ps, pn) || !validResetPin(pn)) { request->send(400, "application/json", "{\"error\":\"bad pin\"}"); return; }
+      ps = String(pn);
+      if (!updateOrCreateJson("/settings.json", "0_Obj.pinreset", ps.c_str())) { request->send(500); return; }
+      strlcpy(pinreset, ps.c_str(), sizeof(pinreset));      // يسري فورًا بلا إعادة تشغيل
     } else if (type == 3) { // Pass
       const char* ap = doc["ap"].is<const char*>() ? doc["ap"].as<const char*>() : "";
       const char* up = doc["up"].is<const char*>() ? doc["up"].as<const char*>() : "";
       const char* em = doc["em"].is<const char*>() ? doc["em"].as<const char*>() : "";
       if (!*ap && !*up && !*em) { request->send(400); return; }
+      if (!strcmp(ap, DEF_ADMIN) || !strcmp(up, DEF_USER) || !strcmp(em, DEF_EM)) { request->send(400, "application/json", "{\"error\":\"default\"}"); return; }
       if ((*ap && strlen(ap) > 64) || (*up && strlen(up) > 64)) { request->send(400); return; }
       if (*em && (strlen(em) < 4 || strlen(em) > 31)) { request->send(400); return; }
       CfgLock _lk;
+      char newTok[33] = "";
       if (*ap) {
         char hp[97];
         if (!hashPassword(ap, hp, sizeof(hp)) || !updateOrCreateJson("/users.json", "0_Obj.password", hp)) {
           request->send(500); return;
         }
+        generateToken(newTok, sizeof(newTok));            // الجلسات القديمة تسقط، وصاحب الطلب يستلم رمزًا جديدًا
+        sessionDropRoles(ROLE_ADMIN);
+        sessionAdd(newTok, ROLE_ADMIN);
       }
       if (*up) {
         char hp[97];
         if (!hashPassword(up, hp, sizeof(hp)) || !updateOrCreateJson("/users.json", "1_Obj.password", hp)) {
           request->send(500); return;
         }
+        sessionDropRoles(ROLE_USER);
       }
       if (*em) {
         char hk[97];
         if (!hashPassword(em, hk, sizeof(hk))) { request->send(500); return; }
-        File kf = LittleFS.open("/em_key", "w");
-        if (!kf) { request->send(500); return; }
-        size_t wk = kf.print(hk);
-        kf.close();
-        if (wk == 0) { request->send(500); return; }
+        if (!writeFileAtomic("/em_key", hk, strlen(hk))) { request->send(500); return; }
         portENTER_CRITICAL(&authMux);
         strlcpy(access_key, hk, sizeof(access_key));
         generateToken(emSess, sizeof(emSess));
         portEXIT_CRITICAL(&authMux);
+      }
+      if (newTok[0]) {
+        char res[64]; snprintf(res, sizeof(res), "{\"token\":\"%s\"}", newTok);
+        request->send(200, "application/json", res);
+        return;
       }
     }
     request->send(200);
@@ -1131,6 +1272,27 @@ void setupServerWeb() {
     request->send(200, "application/json", res);
   });
 
+  server.on("/settings/get_mqtt", HTTP_GET, [](AsyncWebServerRequest *request){
+    if (!isAdminToken(request)) { request->send(401); return; }
+    JsonDocument c, d; mqttLoad(c);
+    d["en"] = c["en"] | false; d["host"] = c["host"] | ""; d["port"] = c["port"] | 1883; d["user"] = c["user"] | "";
+    d["hasPass"] = *(c["pass"] | "") != 0;                       // كلمة المرور لا تُعاد أبدًا
+    d["disc"] = c["disc"] | true; d["ctl"] = c["ctl"] | true;
+    d["state"] = (const char*)mqttc_state(); d["base"] = mqttc_base();
+    String res; serializeJson(d, res);
+    request->send(200, "application/json", res);
+  });
+  server.on("/settings/save_mqtt", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL,
+  [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+    if (!isAdminToken(request)) { if (index == 0) request->send(401); return; }
+    if (!collectBody(request, data, len, index, total, 512)) return;
+    JsonDocument d, out;
+    if (deserializeJson(d, (const char*)request->_tempObject, total) || !d.is<JsonObject>() || !mqttClean(d.as<JsonObjectConst>(), out)) { request->send(400); return; }
+    if (!writeJsonAtomic(MQTT_FILE, out)) { request->send(500); return; }
+    mqttc_reload();
+    request->send(200);
+  });
+
   server.on("/settings/get_comm", HTTP_GET, [](AsyncWebServerRequest *request){
     if (!isAnyToken(request)) { request->send(401); return; }
     char l[40] = "", h[65] = "";
@@ -1158,6 +1320,11 @@ void setupServerWeb() {
         bool hasEm = LittleFS.exists("/em_key");
         JsonDocument d; d["hasAp"] = hasAp; d["hasUp"] = hasUp; d["hasEm"] = hasEm;
         d["ap"] = ""; d["up"] = ""; d["em"] = "";
+        char ek[97];
+        portENTER_CRITICAL(&authMux);
+        strlcpy(ek, access_key, sizeof(ek));
+        portEXIT_CRITICAL(&authMux);
+        d["defAp"] = verifyPassword("admin123", ap); d["defUp"] = verifyPassword("user123", up); d["defEm"] = verifyPassword("1234", ek);   // ما زالت افتراضية؟
         String res; serializeJson(d, res);
         request->send(200, "application/json", res);
     } else { request->send(401); }
@@ -1174,6 +1341,7 @@ void setupServerWeb() {
     char tb[16]; snprintf(tb, sizeof(tb), "%.1f", (double)temperatureRead());
     d["Temp"] = atof(tb);
     d["Wake"] = wr; d["WakePin"] = wp;
+    d["RolledBack"] = otaRolledBack; d["Trial"] = otaTrial;
     String res; serializeJson(d, res);
     request->send(200, "application/json", res);
   });
@@ -1184,6 +1352,7 @@ void setupServerWeb() {
     OtaReq* ota = (OtaReq*)request->_tempObject;
     if (!ota) { request->send(400, "application/json", "{\"error\":\"no file\"}"); return; }
     if (ota->busyReject) { request->send(409, "application/json", "{\"error\":\"ota busy\"}"); return; }
+    const bool isFs = ota->fs;
     bool active = ota->active, started = ota->started, finished = ota->finished, unmounted = ota->fsUnmounted;
     char err[64]; strlcpy(err, ota->err, sizeof(err));
     ota->active = false;
@@ -1201,6 +1370,7 @@ void setupServerWeb() {
       return;
     }
     if (!finished) { request->send(400, "application/json", "{\"error\":\"no file\"}"); return; }
+    if (!isFs) otaArm();
     request->send(200, "application/json", "{\"ok\":true}");
     restartPending = true;
   }, [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
@@ -1290,6 +1460,7 @@ void setupServerWeb() {
         String k = f.readString(); k.trim(); f.close();
         if (k.length()) doc["em_key"] = k;
       }
+      JsonDocument mq; if (mqttLoad(mq)) doc["mqtt"] = mq;
     }
     String out; serializeJson(doc, out);
     AsyncWebServerResponse *response = request->beginResponse(200, "application/json", out);
@@ -1325,16 +1496,20 @@ void setupServerWeb() {
       us[1]["password"] = (const char*)hu;
     }
 
+    // تحقق من مفتاح الطوارئ قبل أي كتابة، كي لا تُطبَّق نسخة نصفها مرفوض
+    char hk[97] = "";
+    const char* ek = doc["em_key"].is<const char*>() ? doc["em_key"].as<const char*>() : "";
+    if (*ek) {
+      bool hashed = strncmp(ek, "sha256$", 7) == 0;
+      if (hashed ? strlen(ek) >= sizeof(hk) : (strlen(ek) < 4 || strlen(ek) > 31 || !hashPassword(ek, hk, sizeof(hk)))) {
+        request->send(400, "application/json", "{\"error\":\"invalid backup\"}"); return;
+      }
+      if (hashed) strlcpy(hk, ek, sizeof(hk));
+    }
+
     {
       CfgLock _lk;
-      File f = LittleFS.open("/settings.json", "w");
-      if (!f) { request->send(500); return; }
-      size_t ws = serializeJsonPretty(st, f); f.close();
-      if (ws == 0) { request->send(500); return; }
-      f = LittleFS.open("/users.json", "w");
-      if (!f) { request->send(500); return; }
-      size_t wu = serializeJsonPretty(us, f); f.close();
-      if (wu == 0) { request->send(500); return; }
+      if (!writeJsonAtomic("/settings.json", st) || !writeJsonAtomic("/users.json", us)) { request->send(500); return; }
       if (doc["nets"].is<JsonArray>()) {
         JsonDocument nd; JsonArray out = nd.to<JsonArray>();
         for (JsonObject n : doc["nets"].as<JsonArray>()) {
@@ -1342,26 +1517,15 @@ void setupServerWeb() {
           if (!*ss || strlen(ss) > 32 || strlen(pw) > 63 || (int)out.size() >= MAX_NETS) continue;
           JsonObject o = out.add<JsonObject>(); o["ssid"] = ss; o["pass"] = pw;
         }
-        File nf = LittleFS.open(NETS_FILE, "w");
-        if (nf) { serializeJson(nd, nf); nf.close(); }
+        if (!writeJsonAtomic(NETS_FILE, nd)) { request->send(500); return; }
       } else if (LittleFS.exists(NETS_FILE)) {
         LittleFS.remove(NETS_FILE);
       }
-      if (doc["em_key"].is<const char*>()) {
-        const char* ek = doc["em_key"].as<const char*>();
-        if (*ek) {
-          char hk[97] = "";
-          const char* toWrite = ek;
-          if (strncmp(ek, "sha256$", 7) != 0) {
-            if (strlen(ek) < 4 || strlen(ek) > 31 || !hashPassword(ek, hk, sizeof(hk))) {
-              request->send(400, "application/json", "{\"error\":\"invalid backup\"}"); return;
-            }
-            toWrite = hk;
-          }
-          File kf = LittleFS.open("/em_key", "w");
-          if (kf) { kf.print(toWrite); kf.close(); }
-        }
+      if (doc["mqtt"].is<JsonObject>()) {
+        JsonDocument mq;
+        if (mqttClean(doc["mqtt"].as<JsonObjectConst>(), mq) && !writeJsonAtomic(MQTT_FILE, mq)) { request->send(500); return; }
       }
+      if (hk[0] && !writeFileAtomic("/em_key", hk, strlen(hk))) { request->send(500); return; }
     }
 
     request->send(200, "application/json", "{\"ok\":true}");
@@ -1594,6 +1758,8 @@ void setupServerWeb() {
 // --- Setup & Loop ---
 
 void setup() {
+  Serial.begin(115200);
+  otaBootCheck();                                  // أولًا: قبل أي كود قد ينهار
   if (!cfgMux) cfgMux = xSemaphoreCreateRecursiveMutex();
   gpio_deep_sleep_hold_dis();                      // فكّ تثبيت الأرجل بعد الاستيقاظ من النوم العميق
   for (int i = 0; i < 6; i++) gpio_hold_dis((gpio_num_t)i);
@@ -1611,25 +1777,33 @@ void setup() {
   EmSetupAPI();
   setupServerWeb();
   drv_boot_load();
+  mqttc_begin(hostname_);
   luaeng_begin();
   server.begin();
 }
 
 void loop() {
+  static const uint32_t loopT0 = millis();         // من بدء العمل الفعلي: setup قد تستغرق دقيقة في تجربة شبكات الواي فاي
+  if (otaTrial && millis() - loopT0 > OTA_CONFIRM_MS) otaConfirm();
   if (sleepAt && (int32_t)(millis() - sleepAt) >= 0) { sleepAt = 0; doDeepSleep(); }
-  if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; ESP.restart(); }
+  if (restartAt && (int32_t)(millis() - restartAt) >= 0) { restartAt = 0; mqttc_shutdown(false); luaeng_shutdown(true); ESP.restart(); }
   if (mdnsApplyPending) { mdnsApplyPending = false; loadHost(); startMdns(); }
   if (wifiApplyPending) {
     wifiApplyPending = false;
     delay(300); // أمهل الرد 200 وقتاً ليصل قبل إعادة ضبط الواي فاي
     applyWiFi();
   }
+  retrySta();
   if (resetWaitUntil) {
     if ((int32_t)(millis() - resetWaitUntil) >= 0) {
       resetWaitUntil = 0;
       logPrintf("Password reset timed out\n");
     } else if (!resetSawHigh) {
-      if (digitalRead(resetPin) == HIGH) resetSawHigh = true;   // يجب أن يكون الزر غير مضغوط أولاً
+      if (gpio_get_level((gpio_num_t)resetPin)) resetSawHigh = true;   // يجب أن يكون الزر غير مضغوط أولاً
+    } else if (resetHold) {                                    // خط I2C ينخفض لحظات فقط أثناء النقل؛ الضغط المطوّل وحده يُبقيه منخفضًا
+      if (gpio_get_level((gpio_num_t)resetPin)) resetLowSince = 0;
+      else if (!resetLowSince) resetLowSince = millis() | 1;
+      else if (millis() - resetLowSince >= 2000) { doPasswordReset(); resetWaitUntil = 0; resetDone = true; resetDoneAt = millis(); }
     } else if (digitalRead(resetPin) == LOW) {
       delay(50);
       if (digitalRead(resetPin) == LOW) {
@@ -1640,6 +1814,8 @@ void loop() {
   }
   if (restartPending) {
     delay(1000); // أمهل الرد وقتاً ليصل ثم أعد التشغيل
+    mqttc_shutdown(false);
+    luaeng_shutdown(true);
     ESP.restart();
   }
   delay(10);

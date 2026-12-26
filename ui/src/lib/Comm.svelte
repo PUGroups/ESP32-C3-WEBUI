@@ -21,8 +21,9 @@
     e.preventDefault();
     if (!hostOk) { ok = false; msg = t('الاسم المحلي: أحرف إنجليزية صغيرة وأرقام وشرطة فقط، دون شرطة في الأول أو الآخر'); return; }
     try {
+      if (!/^([0-9]|10|20|21)$/.test(String(pin).trim())) { ok = false; msg = t('رقم PIN غير صالح: المسموح 0-10 و20 و21'); return; }
+      await api('/settings/save_pin', { pin: String(pin).trim() });
       await api('/settings/save_comm', c);
-      await api('/settings/save_pin', { pin });
       ok = true; msg = t('تم الحفظ');
       if (c.localhost !== origHost) {            // تغيّر الاسم المحلي: الجهاز يعيد التشغيل، ثم نعيد فتح الصفحة
         msg = t('تم الحفظ — يُعاد تشغيل الجهاز لتطبيق الاسم المحلي...');

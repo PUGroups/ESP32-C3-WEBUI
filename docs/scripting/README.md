@@ -15,6 +15,7 @@
 | `os` | ✅ | `time` `date` `clock` `difftime` (جزئية وآمنة) |
 | `storage` | ✅ | مخزن دائم لكل سكريبت (2KB) |
 | `bus` | ✅ | نشر/اشتراك بين السكريبتات |
+| `mqtt` | ✅ | `connected` `publish` `subscribe` `unsubscribe` `sensor` `set`، انظر [../MQTT.md](../MQTT.md) |
 | `i2c` | ✅ | `begin` `scan` `write` `read` `write_read` `write_reg` `read_reg` `stop` |
 | `spi` `uart` | 🕒 | مخطّط |
 | `rmt` `pulse` وبروتوكولات التوقيت | 🕒 | مخطّط |

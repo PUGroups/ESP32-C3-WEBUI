@@ -63,11 +63,11 @@
     },
     {
       "name": "bme280",
-      "version": "1.0",
+      "version": "1.1",
       "api": 2,
-      "size": 3672,
-      "mem": 3488,
-      "sha256": "541e736ac0df1466ef4393b9f49151a3f8b28f8022e790cb51444a2264c0c821",
+      "size": 3716,
+      "mem": 3532,
+      "sha256": "0b2c8c4de6eb5d498ff425f894eca2f192bdcb72099caa3908456f2996895cb7",
       "file": "bme280.drv",
       "info": "BME280/BMP280 temp/press/hum (I2C)",
       "methods": [
@@ -251,11 +251,11 @@
     },
     {
       "name": "ssd1306",
-      "version": "1.0",
+      "version": "1.1",
       "api": 2,
       "size": 6268,
       "mem": 6000,
-      "sha256": "1bf8fed2dd7073fb6b3c2d88a7479da9465cc4d680e8975fd6cc6123d745b1b8",
+      "sha256": "59392065ef73ae09d6585cd3934c7ca991e7350b9ceee98629c0457dfb97c36c",
       "file": "ssd1306.drv",
       "info": "SSD1306/SH1106 OLED 128x64 (I2C)",
       "methods": [
@@ -379,8 +379,8 @@
         "aht20"
       ],
       "file": "aht_dash.lua",
-      "size": 793,
-      "sha256": "2acd7b65bd05bbe7b500339573184aab6ed2c1bd2d2b003cccc817c38c5a8335",
+      "size": 1280,
+      "sha256": "4edb7d7e94c822afd9275fb58bbd04187884b061efba87c0905c3ffcec2e75f3",
       "page_file": "aht_dash.html",
       "page_size": 2913,
       "page_sha256": "9a6ec93ea4f2573924532c1e057a84300827065a64d972fee099270f268767bb"
@@ -396,8 +396,8 @@
         "bme280"
       ],
       "file": "bme_monitor.lua",
-      "size": 650,
-      "sha256": "439af6e7718d9f068b1c900b4f0f79441ddae0379a13bbd9896263681219aff0",
+      "size": 1242,
+      "sha256": "88d910ea1dc7bdb8d3b59e5914ea2d0d0ea84c4ac2162f4834701945314d0a41",
       "page_file": "bme_monitor.html",
       "page_size": 2508,
       "page_sha256": "3ff600d60d6fa4e88cc0e6d737f2bf0138e33b1be0905386982fb9b19c0feedc"
@@ -456,8 +456,8 @@
         "bh1750"
       ],
       "file": "light_meter.lua",
-      "size": 593,
-      "sha256": "40c96fa67bb514e79e0cd3ec3ba2958ac0655a024e7bc5ab9d30b24cbf08b840",
+      "size": 979,
+      "sha256": "3d4d30364a54c8f21a08d4565f1f8e5326cd9182bceacc2f5f71cb5514a3a0eb",
       "page_file": "light_meter.html",
       "page_size": 3452,
       "page_sha256": "642d2653fa6f79da6b1cd9ce01d07dee15a7bde4975749b98e59288384454d33"
@@ -487,8 +487,8 @@
         "ina219"
       ],
       "file": "power_meter.lua",
-      "size": 737,
-      "sha256": "60361291cb49e9b7c351f97ca27db8b01e260950d93b738aaf7d5f96d7edf944",
+      "size": 1372,
+      "sha256": "30f3661b4613e208a2d131a28ab36bc7abc332cd96b95c8f1b815321b7b08a10",
       "page_file": "power_meter.html",
       "page_size": 2467,
       "page_sha256": "820bd0f44243550b08d90191ad70e0d1c1d7cebeb216c5ecad5e52a1acaf8c46"
@@ -550,8 +550,8 @@
         "sht31"
       ],
       "file": "sht_monitor.lua",
-      "size": 626,
-      "sha256": "28e6b962f5e02834c14a244b4d822a90c87ac281317b67a195e3fd7b99edd736",
+      "size": 1113,
+      "sha256": "5dd52cd64137aa45025ce754ccc9a9e35176c629f472342f3c68c6a9e992197d",
       "page_file": "sht_monitor.html",
       "page_size": 2511,
       "page_sha256": "3fa21d76aa23d3139277d1299d7fa6c60b9d45dc564645f14088dc835e7e1d6b"
@@ -591,8 +591,8 @@
         "mpu6050"
       ],
       "file": "tilt_level.lua",
-      "size": 612,
-      "sha256": "ab7219df579455696b55cacaf5a79c22752d5e86e2617b4594caaf4f4c2549f6",
+      "size": 1192,
+      "sha256": "98a4622054bb6a26b614f7090281ca8fa3a1256535e70c412d41e520f5a9834b",
       "page_file": "tilt_level.html",
       "page_size": 2955,
       "page_sha256": "f0685cb674a072a8985adb7545f760859dfb5a2596f85f62039f99ffacab8e80"
@@ -609,8 +609,8 @@
         "bh1750"
       ],
       "file": "weather_station.lua",
-      "size": 911,
-      "sha256": "21587d1b9e43b47d40e745273f91b6c790be2140fb0a3f4db1b6628348249a07",
+      "size": 1443,
+      "sha256": "84eea71a86ff607cb7f10ed928d9bed4a89858a400d9017e33c31aab834deb1c",
       "page_file": "weather_station.html",
       "page_size": 2698,
       "page_sha256": "3206660b4a43175538053fa5743fb452597cbaf6bf46984ee4923a03a2efebb6"

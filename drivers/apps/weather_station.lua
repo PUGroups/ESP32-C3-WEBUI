@@ -11,6 +11,16 @@ local function get(name)
   if d then devs[name] = d end
   return d
 end
+-- Home Assistant (إن كان MQTT مفعّلًا): آخر القيم كل 5 ثوانٍ؛ nil = قراءة فاشلة تظهر «غير معروفة»
+local last = {}
+if mqtt then
+  mqtt.sensor("t", {name = "Temperature", unit = "°C", class = "temperature"})
+  mqtt.sensor("h", {name = "Humidity", unit = "%", class = "humidity"})
+  mqtt.sensor("l", {name = "Light", unit = "lx", class = "illuminance"})
+  timer.every(5000, function()
+    for _, id in ipairs({"t", "h", "l"}) do mqtt.set(id, last[id]) end
+  end)
+end
 timer.every(2000, function()
   local out = {}
   local s = get("sht31")
@@ -23,6 +33,7 @@ timer.every(2000, function()
     local lux = b:read()
     if lux then out.l = lux / 10 end
   end
+  last = out
   p:emit("w", out)
   p:emit("err", (s and b) and "" or (s and "bh1750 ✗" or "sht31 ✗"))
 end)

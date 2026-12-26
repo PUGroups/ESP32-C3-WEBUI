@@ -55,6 +55,12 @@ jobs:
           /tmp/test_vm drivers/apps/*.drv
           node tools/drv/test_store.mjs
 
+      - name: Test Lua engine and MQTT on the host
+        run: |
+          git clone -q --depth 1 -b v7.4.2 https://github.com/bblanchon/ArduinoJson /tmp/ArduinoJson
+          git clone -q --depth 1 -b v2.8 https://github.com/knolleary/pubsubclient /tmp/pubsubclient
+          bash tools/lua/run_tests.sh /tmp/ArduinoJson/src /tmp/pubsubclient/src
+
       - name: Build, sign and test drivers from source
         run: |
           DRV_VER="${GITHUB_REF_NAME#v}"

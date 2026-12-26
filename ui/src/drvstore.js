@@ -5,7 +5,7 @@
 import { authHeaders } from './api.js';
 
 export const DRV_MAX = 4;   // أقصى عدد درايفرات مثبّتة (DRV_MAX_LOADED في الفيرموير)
-export const REPO = 'TNProgrames/ESP32-C3-WEBUI';
+export const REPO = 'PUGroups/ESP32-C3-WEBUI';
 // المصدر الافتراضي GitHub (الشريحة لا تحمل الفهرس). المصدر المحلي احتياطي عند انعدام الإنترنت: ملفات drivers/apps على الجهاز نفسه أو المحاكي.
 export const DEFAULT_INDEX = `https://raw.githubusercontent.com/${REPO}/main/drivers/apps/index.json`;
 export const LOCAL_INDEX = typeof location !== 'undefined' && location.origin

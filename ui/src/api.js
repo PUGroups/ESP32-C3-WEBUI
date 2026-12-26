@@ -2,8 +2,10 @@
 export const session = {
   get token() { return sessionStorage.getItem('token') || ''; },
   get role() { return sessionStorage.getItem('role') || ''; },
+  get setup() { return sessionStorage.getItem('setup') === '1'; },
+  set setup(v) { v ? sessionStorage.setItem('setup', '1') : sessionStorage.removeItem('setup'); },
   set(token, role) { sessionStorage.setItem('token', token); sessionStorage.setItem('role', role); },
-  clear() { sessionStorage.removeItem('token'); sessionStorage.removeItem('role'); }
+  clear() { sessionStorage.removeItem('token'); sessionStorage.removeItem('role'); sessionStorage.removeItem('setup'); }
 };
 
 export class ApiError extends Error {

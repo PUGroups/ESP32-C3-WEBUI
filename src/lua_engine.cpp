@@ -2,6 +2,7 @@
 #include <time.h>
 #include "drv_loader.h"
 #include "fs_router.h"
+#include "mqtt_ha.h"
 #include <Wire.h>
 #include <SPI.h>
 #include <ArduinoJson.h>
@@ -54,6 +55,7 @@ struct Script {
   bool      usesSpi;
   uint8_t   requireDepth;
   uint8_t   drvOpen;      // درايفرات مفتوحة لهذا السكريبت
+  bool      expired;      // تجاوز المهلة: الحارس يقطع كل تعليمة تالية حتى نهاية الاستدعاء
 };
 
 static Script scripts[MAX_SCRIPTS];
@@ -62,7 +64,7 @@ static uint8_t pwmPins[PWM_MAX];       // رقم الدبوس + 1 (0 = فارغ)
 static SemaphoreHandle_t statusMux;
 static QueueHandle_t cmdQ;
 
-enum { C_RUN, C_STOP, C_STOPALL };
+enum { C_RUN, C_STOP, C_STOPALL, C_DROP, C_SHUTDOWN };
 struct Cmd { uint8_t type; char name[NAME_LEN]; char* code; size_t len; };
 
 // ---------- أدوات ----------
@@ -114,9 +116,15 @@ static void* limAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
   return p;
 }
 
+#define HOOK_COUNT 5000
 static void hook(lua_State* L, lua_Debug*) {
   Script* s = me(L);
-  if ((int32_t)(millis() - s->deadline) >= 0) luaL_error(L, "script too slow (>%d ms without yielding)", CALL_BUDGET);
+  if (!s->expired && (int32_t)(millis() - s->deadline) < 0) return;
+  // pcall داخل السكريبت يلتقط الخطأ؛ فبعد انتهاء المهلة نقطع عند كل تعليمة كي لا تنجو حلقة مثل: while true do pcall(f) end
+  s->expired = true;
+  lua_sethook(L, hook, LUA_MASKCOUNT, 1);
+  if (s->L && s->L != L) lua_sethook(s->L, hook, LUA_MASKCOUNT, 1);
+  luaL_error(L, "script too slow (>%d ms without yielding)", CALL_BUDGET);
 }
 
 // ---------- واجهة Lua ----------
@@ -478,6 +486,19 @@ static void pushMsg(uint8_t panel, const char* name, const char* val) {
   xSemaphoreGive(uiMux);
 }
 
+// ---------- mqtt: حساسات واشتراكات (تقرؤها مهمة MQTT تحت uiMux) ----------
+#define MAX_MQ_SENSORS (LUAENG_MQTT_ITEMS - MAX_WIDGETS)
+struct MqSensor { bool used; uint8_t owner; char script[NAME_LEN]; char id[ID_LEN]; char name[24]; char unit[12]; char cls[24]; char val[VAL_LEN]; };
+struct MqSub { bool used; uint8_t owner; char topic[MQTT_TOPIC_LEN]; int ref; };
+struct MqIn { char topic[MQTT_TOPIC_LEN]; char data[MQTT_DATA_LEN]; };
+static MqSensor mqSensors[MAX_MQ_SENSORS];
+static MqSub mqSubs[LUAENG_MQTT_SUBS];
+static QueueHandle_t mqInQ = nullptr;             // يُنشأ عند أول اشتراك
+static void mqDrop(int slot) {
+  for (auto& x : mqSensors) if (x.used && x.owner == slot) x.used = false;
+  for (auto& x : mqSubs) if (x.used && x.owner == slot) x.used = false;
+}
+
 static void uiDrop(int slot) {
   xSemaphoreTake(uiMux, portMAX_DELAY);
   for (int i = 0; i < MAX_PANELS; i++) if (panels[i].used && panels[i].owner == slot) {
@@ -485,6 +506,7 @@ static void uiDrop(int slot) {
     for (auto& w : widgets) if (w.used && w.panel == i) w.used = false;
     for (auto& m : msgs) if (m.seq && m.panel == i) m.seq = 0;
   }
+  mqDrop(slot);
   uiVer++;
   xSemaphoreGive(uiMux);
 }
@@ -559,11 +581,16 @@ static int l_ui_set(lua_State* L) {
   return 0;
 }
 
+static bool encodeBus(lua_State* L, int idx, char* out, size_t cap);   // قيمة بسيطة أو جدول بسيط → JSON
+
 static int l_ui_emit(lua_State* L) {
   int pi = ownedPanel(L, 1);
   const char* n = luaL_checkstring(L, 2);
   if (!safeName(n, ID_LEN)) return luaL_error(L, "bad event name (letters, digits, _ -; max %d)", ID_LEN - 1);
-  char val[VAL_LEN]; encodeVal(L, 3, val, sizeof(val));
+  char val[VAL_LEN];
+  if (lua_type(L, 3) == LUA_TTABLE) {
+    if (!encodeBus(L, 3, val, sizeof(val))) return luaL_error(L, "emit: table must be simple and fit in %d bytes of JSON", VAL_LEN - 1);
+  } else encodeVal(L, 3, val, sizeof(val));
   pushMsg(pi, n, val);
   return 0;
 }
@@ -634,12 +661,6 @@ static void pushVariant(lua_State* L, JsonVariantConst v, int depth) {
   } else lua_pushnil(L);
 }
 
-static void pushJsonValue(lua_State* L, const char* json) {
-  JsonDocument d;
-  if (deserializeJson(d, json)) { lua_pushnil(L); return; }
-  pushVariant(L, d.as<JsonVariantConst>(), 0);
-}
-
 // تُعرَّف لاحقًا (storage و bus)
 static void kvRelease(Script* s);
 static void kvFlushIfDue(Script* s, uint32_t now);
@@ -650,6 +671,12 @@ static int l_storage_clear(lua_State* L);
 static int l_bus_publish(lua_State* L);
 static int l_bus_subscribe(lua_State* L);
 static int l_bus_unsubscribe(lua_State* L);
+static int l_mqtt_connected(lua_State* L);
+static int l_mqtt_publish(lua_State* L);
+static int l_mqtt_subscribe(lua_State* L);
+static int l_mqtt_unsubscribe(lua_State* L);
+static int l_mqtt_sensor(lua_State* L);
+static int l_mqtt_set(lua_State* L);
 static int l_require(lua_State* L);
 static int l_i2c_begin(lua_State* L);
 static int l_i2c_stop(lua_State* L);
@@ -702,12 +729,42 @@ static void failScript(Script* s, const char* msg) {
 
 static bool protectedCall(Script* s, int nargs);
 
+// كل ما قد يرمي خطأ Lua (حجز ذاكرة، metamethod) يجب أن يجري داخل pcall، وإلا استدعت Lua الدالة abort وأُعيد تشغيل الجهاز.
+// لذلك تُحضَّر المعاملات داخل هذه الدوال الوسيطة (دفع دالة C بلا upvalues أو مؤشر خفيف لا يحجز ذاكرة).
+static int t_on_stop(lua_State* L) {
+  lua_getglobal(L, "on_stop");
+  if (lua_isfunction(L, -1)) lua_call(L, 0, 0);
+  return 0;
+}
+struct CallCtx { const char* name; int panel; int ref; JsonVariantConst val; };
+static int t_mqtt_event(lua_State* L) {
+  MqIn* m = (MqIn*)lua_touserdata(L, 1);
+  lua_rawgeti(L, LUA_REGISTRYINDEX, lua_tointeger(L, 2));
+  lua_pushstring(L, m->data); lua_pushstring(L, m->topic);
+  lua_call(L, 2, 0);
+  return 0;
+}
+static int t_bus_event(lua_State* L) {
+  CallCtx* c = (CallCtx*)lua_touserdata(L, 1);
+  lua_rawgeti(L, LUA_REGISTRYINDEX, c->ref);
+  pushVariant(L, c->val, 0);
+  lua_call(L, 1, 0);
+  return 0;
+}
+static int t_ui_event(lua_State* L) {
+  CallCtx* c = (CallCtx*)lua_touserdata(L, 1);
+  lua_getglobal(L, "__ui_dispatch");
+  if (!lua_isfunction(L, -1)) return 0;
+  lua_pushinteger(L, c->panel);
+  lua_pushstring(L, c->name);
+  pushVariant(L, c->val, 0);
+  lua_call(L, 3, 0);
+  return 0;
+}
+
 static void killScript(Script* s) {
   // on_stop(): فرصة لإعادة الأرجل لحالة آمنة قبل الإغلاق (عند الإيقاف أو الاستبدال، لا عند الخطأ)
-  if (s->state == ST_RUN && s->L) {
-    lua_getglobal(s->L, "on_stop");
-    if (lua_isfunction(s->L, -1)) protectedCall(s, 0); else lua_pop(s->L, 1);
-  }
+  if (s->state == ST_RUN && s->L) { lua_pushcfunction(s->L, t_on_stop); protectedCall(s, 0); }
   releaseResources(s);
   xSemaphoreTake(statusMux, portMAX_DELAY);
   s->state = ST_FREE; s->name[0] = 0; s->err[0] = 0;
@@ -717,19 +774,26 @@ static void killScript(Script* s) {
 // استدعاء Lua محمي مع ميزانية زمنية
 static bool protectedCall(Script* s, int nargs) {
   lua_State* L = s->L;
+  s->expired = false;
+  lua_sethook(L, hook, LUA_MASKCOUNT, HOOK_COUNT);
   s->deadline = millis() + CALL_BUDGET;
   if (lua_pcall(L, nargs, 0, 0) != LUA_OK) {
-    const char* m = lua_tostring(L, -1);
-    failScript(s, m ? m : "error");
+    char num[32]; const char* m = "error";
+    if (lua_type(L, -1) == LUA_TSTRING) m = lua_tostring(L, -1);
+    else if (lua_type(L, -1) == LUA_TNUMBER) { snprintf(num, sizeof(num), "%g", (double)lua_tonumber(L, -1)); m = num; }   // lua_tostring على رقم يحجز ذاكرة
+    failScript(s, m);
     return false;
   }
   return true;
 }
 
+static int t_open_libs(lua_State* L);
+
 static void startScript(const char* name, const char* code, size_t len) {
   Script* s = findByName(name);
   if (s) killScript(s);
   else for (auto& x : scripts) if (x.state == ST_FREE) { s = &x; break; }
+  if (!s) for (auto& x : scripts) if (x.state == ST_ERR) { killScript(&x); s = &x; break; }   // سكريبت متوقف بخطأ لا يحجز خانة
   if (!s) { logPrintf("[%s] ERROR: max %d scripts\n", name, MAX_SCRIPTS); return; }
   xSemaphoreTake(statusMux, portMAX_DELAY);
   memset(s, 0, sizeof(*s));
@@ -741,6 +805,20 @@ static void startScript(const char* name, const char* code, size_t len) {
   s->L = lua_newstate(limAlloc, s);
   if (!s->L) { failScript(s, "out of memory"); return; }
   lua_State* L = s->L;
+  lua_pushcfunction(L, t_open_libs);
+  if (!protectedCall(s, 0)) return;
+  if (luaL_loadbufferx(L, UI_PRELUDE, sizeof(UI_PRELUDE) - 1, "=ui", "t") != LUA_OK) { failScript(s, "ui init failed"); return; }
+  if (!protectedCall(s, 0)) return;
+  if (luaL_loadbufferx(L, code, len, name, "t") != LUA_OK) {
+    const char* m = lua_tostring(L, -1);
+    failScript(s, m ? m : "syntax error");
+    return;
+  }
+  if (protectedCall(s, 0)) logPrintf("[%s] started (%u bytes RAM)\n", name, (unsigned)s->mem);
+}
+
+// فتح المكتبات وتسجيل الواجهات (داخل pcall: نفاد الذاكرة هنا خطأ سكريبت لا انهيار)
+static int t_open_libs(lua_State* L) {
   luaL_requiref(L, "_G", luaopen_base, 1); lua_pop(L, 1);
   luaL_requiref(L, "table", luaopen_table, 1); lua_pop(L, 1);
   luaL_requiref(L, "string", luaopen_string, 1); lua_pop(L, 1);
@@ -761,30 +839,21 @@ static void startScript(const char* name, const char* code, size_t len) {
   static const luaL_Reg uiF[]   = { {"_new", l_ui_new}, {"_w", l_ui_w}, {"_set", l_ui_set}, {"_page", l_ui_page}, {"_emit", l_ui_emit}, {NULL, NULL} };
   static const luaL_Reg stoF[]  = { {"get", l_storage_get}, {"set", l_storage_set}, {"remove", l_storage_remove}, {"clear", l_storage_clear}, {NULL, NULL} };
   static const luaL_Reg busF[]  = { {"publish", l_bus_publish}, {"subscribe", l_bus_subscribe}, {"unsubscribe", l_bus_unsubscribe}, {NULL, NULL} };
+  static const luaL_Reg mqF[]   = { {"connected", l_mqtt_connected}, {"publish", l_mqtt_publish}, {"subscribe", l_mqtt_subscribe}, {"unsubscribe", l_mqtt_unsubscribe},
+                                    {"sensor", l_mqtt_sensor}, {"set", l_mqtt_set}, {NULL, NULL} };
   static const luaL_Reg i2cF[]  = { {"begin", l_i2c_begin}, {"stop", l_i2c_stop}, {"scan", l_i2c_scan}, {"write", l_i2c_write}, {"read", l_i2c_read},
                                     {"write_read", l_i2c_write_read}, {"write_reg", l_i2c_write_reg}, {"read_reg", l_i2c_read_reg}, {NULL, NULL} };
   static const luaL_Reg drvF[] = { {"open", l_drv_open}, {"list", l_drv_list}, {NULL, NULL} };
   static const luaL_Reg spiF[] = { {"begin", l_spi_begin}, {"stop", l_spi_stop}, {NULL, NULL} };
   static const luaL_Reg osF[] = { {"time", l_os_time}, {"date", l_os_date}, {"clock", l_os_clock}, {"difftime", l_os_difftime}, {NULL, NULL} };
   reg(L, "os", osF);
+  reg(L, "mqtt", mqF);
   reg(L, "spi", spiF);
   reg(L, "drv", drvF); drvRegister(L);
   reg(L, "storage", stoF); reg(L, "bus", busF); reg(L, "i2c", i2cF);
   lua_pushcfunction(L, l_require); lua_setglobal(L, "require");
   reg(L, "gpio", gpioF); reg(L, "adc", adcF); reg(L, "pwm", pwmF); reg(L, "timer", timF); reg(L, "sys", sysF); reg(L, "ui", uiF);
-  if (luaL_loadbufferx(L, UI_PRELUDE, sizeof(UI_PRELUDE) - 1, "=ui", "t") != LUA_OK || !protectedCall(s, 0)) {
-    if (s->state == ST_RUN) { const char* m = lua_tostring(L, -1); failScript(s, m ? m : "ui init failed"); }
-    return;
-  }
-
-  lua_sethook(L, hook, LUA_MASKCOUNT, 5000);
-  s->deadline = millis() + CALL_BUDGET;
-  if (luaL_loadbufferx(L, code, len, name, "t") != LUA_OK) {
-    const char* m = lua_tostring(L, -1);
-    failScript(s, m ? m : "syntax error");
-    return;
-  }
-  if (protectedCall(s, 0)) logPrintf("[%s] started (%u bytes RAM)\n", name, (unsigned)s->mem);
+  return 0;
 }
 
 static void tickScript(Script* s) {
@@ -828,13 +897,17 @@ static String readText(const String& p) {
   f.close();
   return s;
 }
-static bool writeText(const String& p, const String& s) {
-  File f = LittleFS.open(p, "w");
+// كتابة ذرّية: ملف مؤقت ثم rename (LittleFS يستبدل الهدف دفعة واحدة)، فانقطاع الكهرباء يُبقي النسخة القديمة
+static bool writeFile(const String& p, const uint8_t* d, size_t n) {
+  String tmp = p + ".tmp";
+  File f = LittleFS.open(tmp, "w");
   if (!f) return false;
-  size_t w = f.print(s);
+  size_t w = n ? f.write(d, n) : 0;
   f.close();
-  return w == s.length();
+  if (w != n || !LittleFS.rename(tmp, p)) { LittleFS.remove(tmp); return false; }
+  return true;
 }
+static bool writeText(const String& p, const String& s) { return writeFile(p, (const uint8_t*)s.c_str(), s.length()); }
 static void ensureDir() { if (!LittleFS.exists(SCRIPTS_DIR)) LittleFS.mkdir(SCRIPTS_DIR); }
 static bool autoHas(const String& list, const char* name) {
   int i = 0, n = (int)list.length();
@@ -864,19 +937,21 @@ static char* loadFile(const char* name, size_t* len) {
 }
 
 // عند الإقلاع: يشغّل السكريبتات المعلَّمة تلقائيًا. 3 إقلاعات متتالية خلال 30 ثانية = حلقة انهيار → تُعطَّل كل العلامات
+// الاستيقاظ من النوم العميق لا يُحسب (وإلا عُطّل كل سكريبت يقيس ثم ينام). وضغط RESET عدة مرات متتالية يبقى مخرجًا من سكريبت ينام فور الإقلاع
 static void autorunBoot() {
   String list = readText(AUTO_FILE);
   list.trim();
   if (!list.length()) return;
-  int n = readText(BOOT_FILE).toInt();
-  if (n >= 3) {
+  int n = readText(BOOT_FILE).toInt(), wakePin;
+  bool woke = strcmp(wakeReason(&wakePin), "reset") != 0;
+  if (woke) { if (n) writeText(BOOT_FILE, "0"); }
+  else if (n >= 3) {
     logPrintf("autorun disabled: %d quick reboots in a row\n", n);
     writeText(AUTO_FILE, "");
     writeText(BOOT_FILE, "0");
     return;
   }
-  writeText(BOOT_FILE, String(n + 1));
-  bootClearAt = millis() + 30000;
+  if (!woke) { writeText(BOOT_FILE, String(n + 1)); bootClearAt = millis() + 30000; if (!bootClearAt) bootClearAt = 1; }
   int started = 0, i = 0, len = (int)list.length();
   while (i < len && started < MAX_SCRIPTS) {
     int j = list.indexOf('\n', i);
@@ -1095,20 +1170,156 @@ static void busDrain() {
     busCount--;
     portEXIT_CRITICAL(&busMux);
     JsonDocument d;
-    bool ok = !deserializeJson(d, e.json);
+    if (deserializeJson(d, e.json)) d.clear();
     for (auto& s : scripts) {
       if (s.state != ST_RUN || !s.L || idxOf(&s) == e.src) continue;
       for (int i = 0; i < MAX_SUBS && s.state == ST_RUN; i++) {
         if (!s.subs[i].used || strcmp(s.subs[i].topic, e.topic)) continue;
-        lua_checkstack(s.L, 8);
-        lua_rawgeti(s.L, LUA_REGISTRYINDEX, s.subs[i].ref);
-        if (ok) pushVariant(s.L, d.as<JsonVariantConst>(), 0); else lua_pushnil(s.L);
+        CallCtx c = { nullptr, 0, s.subs[i].ref, d.as<JsonVariantConst>() };
+        lua_pushcfunction(s.L, t_bus_event);
+        lua_pushlightuserdata(s.L, &c);
         protectedCall(&s, 1);
       }
     }
   }
 }
 
+
+// ---------- mqtt ----------
+static int l_mqtt_connected(lua_State* L) { lua_pushboolean(L, mqttc_connected()); return 1; }
+// "~/x" = <base>/x الخاص بهذا الجهاز. wild: يسمح بـ + و#
+static void mqTopic(lua_State* L, int arg, bool wild, char* out) {
+  size_t n; const char* t = luaL_checklstring(L, arg, &n);
+  int w = (t[0] == '~' && t[1] == '/') ? snprintf(out, MQTT_TOPIC_LEN, "%s%s", mqttc_base(), t + 1) : snprintf(out, MQTT_TOPIC_LEN, "%s", t);
+  if (!n || strlen(t) != n || w >= MQTT_TOPIC_LEN) luaL_error(L, "bad topic (1..%d characters)", MQTT_TOPIC_LEN - 1);
+  for (char* p = out; *p; p++) {
+    if ((unsigned char)*p < 0x20) luaL_error(L, "bad topic");
+    if (*p != '+' && *p != '#') continue;
+    bool alone = (p == out || p[-1] == '/') && (p[1] == 0 || (*p == '+' && p[1] == '/'));
+    if (!wild || !alone) luaL_error(L, "bad topic: wildcard not allowed here");
+  }
+}
+// mqtt.publish(topic, value [, retain]) -> true | false (معطّل أو الطابور ممتلئ)
+static int l_mqtt_publish(lua_State* L) {
+  char topic[MQTT_TOPIC_LEN], data[MQTT_DATA_LEN];
+  mqTopic(L, 1, false, topic);
+  int t = lua_type(L, 2);
+  if (t == LUA_TSTRING) {
+    size_t n; const char* s = lua_tolstring(L, 2, &n);
+    if (n >= sizeof(data) || strlen(s) != n) return luaL_error(L, "value too long (max %d bytes of text)", (int)sizeof(data) - 1);
+    memcpy(data, s, n + 1);
+  } else if ((t != LUA_TNUMBER && t != LUA_TBOOLEAN && t != LUA_TTABLE) || !encodeBus(L, 2, data, sizeof(data)))
+    return luaL_error(L, "mqtt value must be number|string|boolean|simple table (max %d bytes)", (int)sizeof(data) - 1);
+  lua_pushboolean(L, mqttc_publish(topic, data, lua_toboolean(L, 3)));
+  return 1;
+}
+// mqtt.subscribe(topic, fn): fn(data, topic)
+static int l_mqtt_subscribe(lua_State* L) {
+  int me_ = idxOf(me(L)); char topic[MQTT_TOPIC_LEN];
+  mqTopic(L, 1, true, topic);
+  luaL_checktype(L, 2, LUA_TFUNCTION);
+  int slot = -1;
+  for (int i = 0; i < LUAENG_MQTT_SUBS; i++) if (mqSubs[i].used && mqSubs[i].owner == me_ && !strcmp(mqSubs[i].topic, topic)) slot = i;
+  bool again = slot >= 0;
+  if (!again) for (int i = 0; i < LUAENG_MQTT_SUBS; i++) if (!mqSubs[i].used) { slot = i; break; }
+  if (slot < 0) return luaL_error(L, "too many MQTT subscriptions (max %d total)", LUAENG_MQTT_SUBS);
+  if (!mqInQ) mqInQ = xQueueCreate(6, sizeof(MqIn));
+  if (!mqInQ) return luaL_error(L, "out of memory");
+  lua_pushvalue(L, 2);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  if (again) luaL_unref(L, LUA_REGISTRYINDEX, mqSubs[slot].ref);
+  xSemaphoreTake(uiMux, portMAX_DELAY);
+  mqSubs[slot].owner = me_; mqSubs[slot].ref = ref; strcpy(mqSubs[slot].topic, topic); mqSubs[slot].used = true;
+  xSemaphoreGive(uiMux);
+  return 0;
+}
+static int l_mqtt_unsubscribe(lua_State* L) {
+  int me_ = idxOf(me(L)); char topic[MQTT_TOPIC_LEN];
+  mqTopic(L, 1, true, topic);
+  for (auto& x : mqSubs) if (x.used && x.owner == me_ && !strcmp(x.topic, topic)) {
+    luaL_unref(L, LUA_REGISTRYINDEX, x.ref);
+    xSemaphoreTake(uiMux, portMAX_DELAY); x.used = false; xSemaphoreGive(uiMux);
+  }
+  return 0;
+}
+// mqtt.sensor(id [, {name=, unit=, class=}]) ثم mqtt.set(id, value): كيان حساس في Home Assistant
+static int l_mqtt_sensor(lua_State* L) {
+  Script* s = me(L); const char* id = luaL_checkstring(L, 1);
+  if (!safeName(id, ID_LEN)) return luaL_error(L, "bad sensor id (letters, digits, _ -; max %d)", ID_LEN - 1);
+  MqSensor n; memset(&n, 0, sizeof(n));
+  n.used = true; n.owner = idxOf(s); strcpy(n.script, s->name); strcpy(n.id, id); strcpy(n.val, "null");
+  if (!lua_isnoneornil(L, 2)) {
+    luaL_checktype(L, 2, LUA_TTABLE);
+    struct { const char* k; char* d; size_t c; } F[] = { { "name", n.name, sizeof n.name }, { "unit", n.unit, sizeof n.unit }, { "class", n.cls, sizeof n.cls } };
+    for (auto& f : F) {
+      lua_getfield(L, 2, f.k);
+      if (lua_type(L, -1) == LUA_TSTRING) strncpy(f.d, lua_tostring(L, -1), f.c - 1);
+      lua_pop(L, 1);
+    }
+  }
+  int slot = -1;
+  for (int i = 0; i < MAX_MQ_SENSORS; i++) if (mqSensors[i].used && mqSensors[i].owner == n.owner && !strcmp(mqSensors[i].id, id)) slot = i;
+  if (slot >= 0) strcpy(n.val, mqSensors[slot].val);
+  else for (int i = 0; i < MAX_MQ_SENSORS; i++) if (!mqSensors[i].used) { slot = i; break; }
+  if (slot < 0) return luaL_error(L, "too many MQTT sensors (max %d total)", MAX_MQ_SENSORS);
+  xSemaphoreTake(uiMux, portMAX_DELAY); mqSensors[slot] = n; xSemaphoreGive(uiMux);
+  return 0;
+}
+static int l_mqtt_set(lua_State* L) {
+  int me_ = idxOf(me(L)); const char* id = luaL_checkstring(L, 1);
+  char val[VAL_LEN]; encodeVal(L, 2, val, sizeof(val));
+  for (auto& x : mqSensors) if (x.used && x.owner == me_ && !strcmp(x.id, id)) {
+    xSemaphoreTake(uiMux, portMAX_DELAY); strcpy(x.val, val); xSemaphoreGive(uiMux);
+    return 0;
+  }
+  return luaL_error(L, "call mqtt.sensor('%s') first", id);
+}
+
+bool luaeng_item(int i, LuaItem* o) {
+  if (!uiMux || i < 0 || i >= LUAENG_MQTT_ITEMS) return false;
+  bool ok = false; memset(o, 0, sizeof(*o));
+  xSemaphoreTake(uiMux, portMAX_DELAY);
+  if (i < MAX_WIDGETS) {
+    const Widget& w = widgets[i];
+    if (w.used && panels[w.panel].used) {
+      const Panel& p = panels[w.panel];
+      ok = true; o->type = w.type; o->panel = w.panel; o->mn = w.mn; o->mx = w.mx;
+      for (int k = 0; k < w.panel; k++) if (panels[k].used && panels[k].owner == p.owner) o->ord++;
+      strcpy(o->script, p.script); strcpy(o->id, w.id); strcpy(o->label, w.label); strcpy(o->val, w.val);
+    }
+  } else {
+    const MqSensor& x = mqSensors[i - MAX_WIDGETS];
+    if (x.used) {
+      ok = true; o->type = LI_SENSOR;
+      strcpy(o->script, x.script); strcpy(o->id, x.id); strcpy(o->label, x.name); strcpy(o->unit, x.unit); strcpy(o->cls, x.cls); strcpy(o->val, x.val);
+    }
+  }
+  xSemaphoreGive(uiMux);
+  return ok;
+}
+bool luaeng_mqtt_sub(int i, char* t) {
+  if (!uiMux) return false;
+  xSemaphoreTake(uiMux, portMAX_DELAY);
+  bool ok = mqSubs[i].used; if (ok) strcpy(t, mqSubs[i].topic);
+  xSemaphoreGive(uiMux);
+  return ok;
+}
+void luaeng_mqtt_in(const char* topic, const char* data) {
+  if (!mqInQ || strlen(topic) >= MQTT_TOPIC_LEN || strlen(data) >= MQTT_DATA_LEN) return;
+  MqIn m = {}; strcpy(m.topic, topic); strcpy(m.data, data);
+  if (xQueueSend(mqInQ, &m, 0) != pdTRUE) logPrintf("[mqtt] scripts are busy, message dropped\n");
+}
+static void mqDrain() {
+  MqIn m;
+  for (int n = 0; mqInQ && n < 6 && xQueueReceive(mqInQ, &m, 0) == pdTRUE; n++)
+    for (auto& x : mqSubs) {
+      if (!x.used || !mqttTopicMatch(x.topic, m.topic)) continue;
+      Script* s = &scripts[x.owner];
+      if (s->state != ST_RUN || !s->L) continue;
+      lua_pushcfunction(s->L, t_mqtt_event); lua_pushlightuserdata(s->L, &m); lua_pushinteger(s->L, x.ref);
+      protectedCall(s, 2);
+    }
+}
 
 // ---------- I2C (ناقل مشترك بين السكريبتات؛ المهمة الوحيدة التي تلمسه هي مهمة المحرك) ----------
 #define I2C_MAX 128
@@ -1466,7 +1677,7 @@ struct DrvHandle { DrvEntry* e; uint32_t ctx; };
 static void drvClose(lua_State* L, DrvHandle* h) {
   if (!h->e) return;
   Script* s = me(L);
-  g_drvScript = s; g_drvErr = 0;
+  g_drvScript = s; g_drvErr = 0; g_delayLeft = 3000;
   drv_vm_close(h->e, h->ctx);
   g_drvScript = nullptr;
   drv_release(h->e);
@@ -1527,6 +1738,7 @@ static int l_drv_open(lua_State* L) {
 static int l_drv_call(lua_State* L) {
   DrvHandle* h = (DrvHandle*)luaL_checkudata(L, 1, DRV_MT);
   if (!h->e) return failResult(L, "closed");
+  if (lua_touserdata(L, lua_upvalueindex(2)) != h->e) return failResult(L, "bad_args");   // دالة درايفر استُدعيت على مقبض درايفر آخر
   Script* s = me(L);
   const int mi = (int)lua_tointeger(L, lua_upvalueindex(1));
   const DrvMethodInfo& m = h->e->ops.methods[mi];
@@ -1588,7 +1800,8 @@ static int l_drv_index(lua_State* L) {
   const DrvOps* o = &h->e->ops;
   for (int i = 0; i < o->nmethods; i++) if (!strcmp(o->methods[i].name, key)) {
     lua_pushinteger(L, i);
-    lua_pushcclosure(L, l_drv_call, 1);
+    lua_pushlightuserdata(L, h->e);
+    lua_pushcclosure(L, l_drv_call, 2);
     lua_pushvalue(L, -1); lua_setfield(L, -3, key);
     return 1;
   }
@@ -1620,6 +1833,7 @@ static void drvRegister(lua_State* L) {
   lua_pushcfunction(L, l_drv_index);    lua_setfield(L, -2, "__index");
   lua_pushcfunction(L, l_drv_gc);       lua_setfield(L, -2, "__gc");
   lua_pushcfunction(L, l_drv_tostring); lua_setfield(L, -2, "__tostring");
+  lua_pushboolean(L, 0);                lua_setfield(L, -2, "__metatable");   // لا يصل السكريبت إلى __gc مباشرة
   lua_pop(L, 1);
 }
 
@@ -1656,11 +1870,12 @@ static int l_require(lua_State* L) {
   if (s->requireDepth >= 4) return luaL_error(L, "require nested too deep (circular?)");
   size_t len = 0;
   uint32_t t0 = millis();
-  char* buf = loadPath(String(LIB_DIR) + "/" + name + ".lua", &len);
+  char* buf;
+  { buf = loadPath(String(LIB_DIR) + "/" + name + ".lua", &len); }
   s->deadline += millis() - t0;
   if (!buf) return luaL_error(L, "module '%s' not found (/scripts/lib/%s.lua)", name, name);
-  String chunk = String("lib/") + name;
-  int st = luaL_loadbufferx(L, buf, len, chunk.c_str(), "t");
+  char chunk[NAME_LEN + 8]; snprintf(chunk, sizeof(chunk), "lib/%s", name);   // لا String هنا: lua_error يقفز فوق المدمّرات
+  int st = luaL_loadbufferx(L, buf, len, chunk, "t");
   free(buf);
   if (st != LUA_OK) return lua_error(L);
   lua_pushstring(L, name);
@@ -1682,17 +1897,22 @@ static void handleEvent(const UiEv& e) {
   for (auto& w : widgets) if (w.used && w.panel == e.panel && !strcmp(w.id, e.name) &&
       (w.type == W_SWITCH || w.type == W_SLIDER || w.type == W_INPUT)) strcpy(w.val, e.val);
   xSemaphoreGive(uiMux);
-  lua_State* L = s->L;
-  lua_getglobal(L, "__ui_dispatch");
-  if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return; }
-  lua_pushinteger(L, e.panel);
-  lua_pushstring(L, e.name);
-  pushJsonValue(L, e.val);
-  protectedCall(s, 3);
+  JsonDocument d;
+  if (deserializeJson(d, e.val)) d.clear();
+  CallCtx c = { e.name, e.panel, 0, d.as<JsonVariantConst>() };
+  lua_pushcfunction(s->L, t_ui_event);
+  lua_pushlightuserdata(s->L, &c);
+  protectedCall(s, 1);
 }
+
+static volatile bool shutdownDone = false;
+static uint8_t* g_stackBase = nullptr;
+// تستدعيها نواة Lua قبل كل استدعاء C متداخل: عودية عميقة (pcall/gsub/metamethod) تصبح خطأ سكريبت بدل طفحان مكدس المهمة
+extern "C" int esp_lua_stack_low(void) { uint8_t here; return g_stackBase && (size_t)(&here - g_stackBase) < 4096; }
 
 static void engineTask(void*) {
   Cmd c;
+  g_stackBase = (uint8_t*)xTaskGetStackStart(NULL);
   vTaskDelay(pdMS_TO_TICKS(2500));   // أمهل الواي فاي والخادم قبل تشغيل السكريبتات التلقائية
   autorunBoot();
   for (;;) {
@@ -1702,13 +1922,24 @@ static void engineTask(void*) {
       else if (c.type == C_STOP) {
         Script* s = findByName(c.name);
         if (s) { killScript(s); logPrintf("[%s] stopped\n", c.name); }
-      } else if (c.type == C_STOPALL) {
+      } else if (c.type == C_DROP) {                       // حذف: أوقفه ثم احذف مخزنه (بعد الإيقاف، لأن الإيقاف قد يحفظه)
+        Script* s = findByName(c.name);
+        if (s) killScript(s);
+        String dp = kvPath(c.name);
+        if (LittleFS.exists(dp)) LittleFS.remove(dp);
+      } else if (c.type == C_STOPALL || c.type == C_SHUTDOWN) {
         for (auto& s : scripts) if (s.state != ST_FREE) killScript(&s);
+        if (c.type == C_SHUTDOWN) {
+          if (c.len && bootClearAt) { bootClearAt = 0; writeText(BOOT_FILE, "0"); }
+          shutdownDone = true;
+          for (;;) vTaskDelay(pdMS_TO_TICKS(1000));        // الجهاز على وشك إعادة التشغيل أو النوم
+        }
       }
     }
     UiEv ev;
     while (xQueueReceive(evQ, &ev, 0) == pdTRUE) handleEvent(ev);
     busDrain();
+    mqDrain();
     for (auto& s : scripts) if (s.state == ST_RUN) tickScript(&s);
     // تحديث حالة الذاكرة للعرض
   }
@@ -1754,6 +1985,20 @@ bool luaeng_stop(const char* name) {
   if (!cmdQ || !luaeng_valid_name(name)) return false;
   Cmd c = {}; c.type = C_STOP; strncpy(c.name, name, NAME_LEN - 1);
   return xQueueSend(cmdQ, &c, 0) == pdTRUE;
+}
+
+// إيقاف نظيف قبل إعادة التشغيل أو النوم: يشغّل on_stop ويحفظ storage، وينتظر حتى maxMs
+void luaeng_shutdown(bool restarting, uint32_t maxMs) {
+  if (!cmdQ) return;
+  Cmd c = {}; c.type = C_SHUTDOWN; c.len = restarting ? 1 : 0;
+  if (xQueueSend(cmdQ, &c, pdMS_TO_TICKS(500)) != pdTRUE) return;
+  for (uint32_t t0 = millis(); !shutdownDone && millis() - t0 < maxMs;) delay(10);
+}
+
+// 0 = حر · 1 = ناقل I2C · 2 = مستعمل لغير ذلك (سكريبت أو SPI)
+int luaeng_pin_use(int pin) {
+  if (pin < 0 || pin >= NUM_PINS || !pinOwner[pin]) return 0;
+  return pinOwner[pin] == PIN_I2C ? 1 : 2;
 }
 
 void luaeng_stop_all() { if (cmdQ) { Cmd c = {}; c.type = C_STOPALL; xQueueSend(cmdQ, &c, 0); } }
@@ -1856,11 +2101,7 @@ bool luaeng_ui_event(int panel, const char* name, const char* valJson) {
 bool luaeng_save(const char* name, const char* code, size_t len, const char* page) {
   if (!luaeng_valid_name(name) || len == 0 || len > MAX_CODE) return false;
   ensureDir();
-  File f = LittleFS.open(String(SCRIPTS_DIR) + "/" + name + ".lua", "w");
-  if (!f) return false;
-  size_t w = f.write((const uint8_t*)code, len);
-  f.close();
-  if (w != len) return false;
+  if (!writeFile(String(SCRIPTS_DIR) + "/" + name + ".lua", (const uint8_t*)code, len)) return false;
   String pp = String(SCRIPTS_DIR) + "/" + name + ".page";
   if (page && *page) writeText(pp, String(page));
   else if (LittleFS.exists(pp)) LittleFS.remove(pp);
@@ -1886,13 +2127,13 @@ bool luaeng_set_auto(const char* name, bool on) {
 
 bool luaeng_delete(const char* name) {
   if (!luaeng_valid_name(name)) return false;
-  luaeng_stop(name);
+  Cmd c = {}; c.type = C_DROP; strncpy(c.name, name, NAME_LEN - 1);
+  if (!cmdQ || xQueueSend(cmdQ, &c, pdMS_TO_TICKS(200)) != pdTRUE) return false;
   luaeng_set_auto(name, false);
+  mqttc_forget(name);
   String b = String(SCRIPTS_DIR) + "/" + name;
   if (LittleFS.exists(b + ".lua")) LittleFS.remove(b + ".lua");
   if (LittleFS.exists(b + ".page")) LittleFS.remove(b + ".page");
-  String dp = kvPath(name);
-  if (LittleFS.exists(dp)) LittleFS.remove(dp);
   return true;
 }
 
@@ -1952,11 +2193,7 @@ bool luaeng_save_lib(const char* name, const char* code, size_t len) {
   if (!luaeng_valid_name(name) || len == 0 || len > MAX_CODE) return false;
   ensureDir();
   if (!LittleFS.exists(LIB_DIR)) LittleFS.mkdir(LIB_DIR);
-  File f = LittleFS.open(String(LIB_DIR) + "/" + name + ".lua", "w");
-  if (!f) return false;
-  size_t w = f.write((const uint8_t*)code, len);
-  f.close();
-  return w == len;
+  return writeFile(String(LIB_DIR) + "/" + name + ".lua", (const uint8_t*)code, len);
 }
 
 bool luaeng_delete_lib(const char* name) {
